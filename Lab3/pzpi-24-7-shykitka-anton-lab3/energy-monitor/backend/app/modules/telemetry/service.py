@@ -1,7 +1,6 @@
 """Сервіс обробки телеметрії, контролю часових пропусків, агрегації, оптимізації тарифів та профілів."""
 
 import uuid
-from collections import defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -185,15 +184,14 @@ class TelemetryService:
                     # а поточний відлік покриває expected_step — без подвійного обліку енергії.
                     gap_covered_sec = max(1.0, gap_seconds - float(expected_step))
                     interp_dt_hours = Decimal(str(gap_covered_sec)) / SECONDS_PER_HOUR
-                    interp_kwh = (
-                        (interp_p / WATTS_PER_KILOWATT) * interp_dt_hours
-                    ).quantize(Decimal("0.000001"))
+                    interp_raw_kwh = (interp_p / WATTS_PER_KILOWATT) * interp_dt_hours
+                    interp_kwh = interp_raw_kwh.quantize(Decimal("0.000001"))
 
                     local_midpoint = to_user_local_time(midpoint_ts, user_tz)
                     zone, rate = TariffService.resolve_zone_and_rate(
                         line.tariff, local_midpoint.time()
                     )
-                    interp_cost = (interp_kwh * rate).quantize(Decimal("0.0001"))
+                    interp_cost = (interp_raw_kwh * rate).quantize(Decimal("0.0001"))
 
                     interp_reading = await self.telemetry_repo.create(
                         power_line_id=line.id,
@@ -243,15 +241,14 @@ class TelemetryService:
                 )
 
             dt_hours = Decimal(str(dt_seconds)) / SECONDS_PER_HOUR
-            energy_delta_kwh = (
-                (active_power / WATTS_PER_KILOWATT) * dt_hours
-            ).quantize(Decimal("0.000001"))
+            raw_energy_kwh = (active_power / WATTS_PER_KILOWATT) * dt_hours
+            energy_delta_kwh = raw_energy_kwh.quantize(Decimal("0.000001"))
 
             local_sample_dt = to_user_local_time(sample_ts, user_tz)
             zone, rate = TariffService.resolve_zone_and_rate(
                 line.tariff, local_sample_dt.time()
             )
-            cost_delta = (energy_delta_kwh * rate).quantize(Decimal("0.0001"))
+            cost_delta = (raw_energy_kwh * rate).quantize(Decimal("0.0001"))
 
             # 3. Детектування аномалій: стрибки ΔP, перевантаження за струмом, вихід напруги за ±10%
             if previous_reading is not None:
@@ -397,65 +394,26 @@ class TelemetryService:
         effective_units = unit_system or owner_units
         currency = line.tariff.currency if line.tariff is not None else "UAH"
 
-        readings = await self.telemetry_repo.get_range_for_line(
+        stats = await self.telemetry_repo.get_summary_aggregates(
             power_line_id=power_line_id,
             start_time=start_time,
             end_time=end_time,
-            limit=5000,
         )
-        if not readings:
-            disp_e, e_unit = convert_energy(Decimal("0.0000"), effective_units)
-            disp_p, p_unit = convert_power(Decimal("0.00"), effective_units)
-            return TelemetrySummaryResponse(
-                power_line_id=power_line_id,
-                total_readings=0,
-                interpolated_readings=0,
-                buffered_readings=0,
-                total_energy_kwh=Decimal("0.0000"),
-                day_energy_kwh=Decimal("0.0000"),
-                night_energy_kwh=Decimal("0.0000"),
-                total_cost=Decimal("0.00"),
-                avg_power_watts=Decimal("0.00"),
-                peak_power_watts=Decimal("0.00"),
-                currency=currency,
-                unit_system=effective_units,
-                energy_unit=e_unit,
-                power_unit=p_unit,
-                display_total_energy=disp_e,
-                display_avg_power=disp_p,
-                display_peak_power=disp_p,
-            )
-
-        total_kwh = sum((r.energy_delta_kwh for r in readings), Decimal("0.000000"))
-        day_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "DAY"),
-            Decimal("0.000000"),
-        )
-        night_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "NIGHT"),
-            Decimal("0.000000"),
-        )
-        total_cost = sum((r.cost_delta for r in readings), Decimal("0.0000"))
-        avg_power = sum((r.active_power for r in readings), Decimal("0.00")) / Decimal(
-            len(readings)
-        )
-        peak_power = max(r.active_power for r in readings)
-
-        disp_total_e, e_unit = convert_energy(total_kwh, effective_units)
-        disp_avg_p, p_unit = convert_power(avg_power, effective_units)
-        disp_peak_p, _ = convert_power(peak_power, effective_units)
+        disp_total_e, e_unit = convert_energy(stats.total_energy_kwh, effective_units)
+        disp_avg_p, p_unit = convert_power(stats.avg_power_watts, effective_units)
+        disp_peak_p, _ = convert_power(stats.peak_power_watts, effective_units)
 
         return TelemetrySummaryResponse(
             power_line_id=power_line_id,
-            total_readings=len(readings),
-            interpolated_readings=sum(1 for r in readings if r.is_interpolated),
-            buffered_readings=sum(1 for r in readings if r.is_buffered),
-            total_energy_kwh=total_kwh.quantize(Decimal("0.0001")),
-            day_energy_kwh=day_kwh.quantize(Decimal("0.0001")),
-            night_energy_kwh=night_kwh.quantize(Decimal("0.0001")),
-            total_cost=total_cost.quantize(Decimal("0.01")),
-            avg_power_watts=avg_power.quantize(Decimal("0.01")),
-            peak_power_watts=peak_power.quantize(Decimal("0.01")),
+            total_readings=stats.total_readings,
+            interpolated_readings=stats.interpolated_readings,
+            buffered_readings=stats.buffered_readings,
+            total_energy_kwh=stats.total_energy_kwh.quantize(Decimal("0.0001")),
+            day_energy_kwh=stats.day_energy_kwh.quantize(Decimal("0.0001")),
+            night_energy_kwh=stats.night_energy_kwh.quantize(Decimal("0.0001")),
+            total_cost=stats.total_cost.quantize(Decimal("0.01")),
+            avg_power_watts=stats.avg_power_watts.quantize(Decimal("0.01")),
+            peak_power_watts=stats.peak_power_watts.quantize(Decimal("0.01")),
             currency=currency,
             unit_system=effective_units,
             energy_unit=e_unit,
@@ -473,14 +431,15 @@ class TelemetryService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> TelemetryAggregationResponse:
-        """Агрегує часовий ряд споживання за годинами, добами або місяцями у часовому поясі користувача."""
+        """Агрегує часовий ряд споживання в SQL за годинами, добами або місяцями без ліміту рядків."""
         line = await self.line_service.get_user_line(power_line_id, user.id)
         currency = line.tariff.currency if line.tariff is not None else "UAH"
-        readings = await self.telemetry_repo.get_range_for_line(
+        raw_buckets = await self.telemetry_repo.get_bucketed_aggregates(
             power_line_id=power_line_id,
+            granularity=granularity,
+            tz_name=user.timezone,
             start_time=start_time,
             end_time=end_time,
-            limit=5000,
         )
 
         fmt_map = {
@@ -489,46 +448,26 @@ class TelemetryService:
             "month": "%Y-%m",
         }
         bucket_fmt = fmt_map[granularity]
-        grouped: dict[str, list[TelemetryReading]] = defaultdict(list)
-
-        for reading in readings:
-            local_dt = to_user_local_time(reading.recorded_at, user.timezone)
-            grouped[local_dt.strftime(bucket_fmt)].append(reading)
 
         _, energy_unit = convert_energy(Decimal(0), user.measurement_system)
         _, power_unit = convert_power(Decimal(0), user.measurement_system)
 
         buckets: list[TelemetryBucketRead] = []
-        for label in sorted(grouped.keys()):
-            items = grouped[label]
-            tot_e = sum((r.energy_delta_kwh for r in items), Decimal("0.000000"))
-            day_e = sum(
-                (r.energy_delta_kwh for r in items if r.tariff_zone == "DAY"),
-                Decimal("0.000000"),
-            )
-            night_e = sum(
-                (r.energy_delta_kwh for r in items if r.tariff_zone == "NIGHT"),
-                Decimal("0.000000"),
-            )
-            tot_c = sum((r.cost_delta for r in items), Decimal("0.0000"))
-            avg_p = sum((r.active_power for r in items), Decimal("0.00")) / Decimal(
-                len(items)
-            )
-            peak_p = max(r.active_power for r in items)
-            disp_e, _ = convert_energy(tot_e, user.measurement_system)
-            disp_peak, _ = convert_power(peak_p, user.measurement_system)
+        for item in raw_buckets:
+            disp_e, _ = convert_energy(item.total_energy_kwh, user.measurement_system)
+            disp_peak, _ = convert_power(item.peak_power_watts, user.measurement_system)
 
             buckets.append(
                 TelemetryBucketRead(
-                    bucket_label=label,
-                    readings_count=len(items),
-                    interpolated_count=sum(1 for r in items if r.is_interpolated),
-                    total_energy_kwh=tot_e.quantize(Decimal("0.0001")),
-                    day_energy_kwh=day_e.quantize(Decimal("0.0001")),
-                    night_energy_kwh=night_e.quantize(Decimal("0.0001")),
-                    total_cost=tot_c.quantize(Decimal("0.01")),
-                    avg_power_watts=avg_p.quantize(Decimal("0.01")),
-                    peak_power_watts=peak_p.quantize(Decimal("0.01")),
+                    bucket_label=item.bucket_start.strftime(bucket_fmt),
+                    readings_count=item.readings_count,
+                    interpolated_count=item.interpolated_count,
+                    total_energy_kwh=item.total_energy_kwh.quantize(Decimal("0.0001")),
+                    day_energy_kwh=item.day_energy_kwh.quantize(Decimal("0.0001")),
+                    night_energy_kwh=item.night_energy_kwh.quantize(Decimal("0.0001")),
+                    total_cost=item.total_cost.quantize(Decimal("0.01")),
+                    avg_power_watts=item.avg_power_watts.quantize(Decimal("0.01")),
+                    peak_power_watts=item.peak_power_watts.quantize(Decimal("0.01")),
                     display_energy=disp_e,
                     display_peak_power=disp_peak,
                 )
@@ -553,7 +492,7 @@ class TelemetryService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> TariffOptimizationResponse:
-        """Обчислює рентабельність двозонного тарифу та потенційну економію при зміщенні навантаження на ніч."""
+        """Обчислює рентабельність двозонного тарифу в SQL без обмеження кількості записів."""
         line = await self.line_service.get_user_line(power_line_id, user.id)
         tariff = line.tariff
         day_rate = tariff.day_rate_per_kwh if tariff else DEFAULT_DAY_RATE_UAH
@@ -561,23 +500,16 @@ class TelemetryService:
         night_rate = (day_rate * night_mult).quantize(Decimal("0.0001"))
         currency = tariff.currency if tariff else "UAH"
 
-        readings = await self.telemetry_repo.get_range_for_line(
+        stats = await self.telemetry_repo.get_summary_aggregates(
             power_line_id=power_line_id,
             start_time=start_time,
             end_time=end_time,
-            limit=5000,
         )
 
-        total_kwh = sum((r.energy_delta_kwh for r in readings), Decimal("0.000000"))
-        day_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "DAY"),
-            Decimal("0.000000"),
-        )
-        night_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "NIGHT"),
-            Decimal("0.000000"),
-        )
-        actual_cost = sum((r.cost_delta for r in readings), Decimal("0.0000"))
+        total_kwh = stats.total_energy_kwh
+        day_kwh = stats.day_energy_kwh
+        night_kwh = stats.night_energy_kwh
+        actual_cost = stats.total_cost
         flat_cost = (total_kwh * day_rate).quantize(Decimal("0.01"))
         current_savings = max(Decimal("0.00"), flat_cost - actual_cost).quantize(
             Decimal("0.01")

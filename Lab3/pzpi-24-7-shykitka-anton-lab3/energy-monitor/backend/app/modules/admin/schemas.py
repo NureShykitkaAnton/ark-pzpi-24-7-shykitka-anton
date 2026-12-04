@@ -72,12 +72,16 @@ class SystemExportBundle(BaseModel):
 
 
 class SystemImportRequest(BaseModel):
-    """Схема імпорту налаштувань із обов'язковою перевіркою цілісності."""
+    """Схема імпорту налаштувань із обов'язковою перевіркою цілісності SHA-256."""
 
     tariffs: list[dict[str, Any]] = []
     power_lines: list[dict[str, Any]] = []
     budgets: list[dict[str, Any]] = []
-    checksum_sha256: str | None = None
+    checksum_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        description="Обов'язкова контрольна сума SHA-256 для верифікації цілісності пакета",
+    )
 
 
 class SystemImportResponse(BaseModel):

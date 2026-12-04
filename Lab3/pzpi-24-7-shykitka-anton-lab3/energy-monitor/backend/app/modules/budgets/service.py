@@ -3,11 +3,15 @@
 import calendar
 import uuid
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from app.core.exceptions import ConflictException, NotFoundException
-from app.core.i18n import build_budget_warning_message, to_user_local_time
+from app.core.i18n import (
+    build_budget_warning_message,
+    resolve_timezone,
+    to_user_local_time,
+)
 from app.modules.budgets.models import Budget
 from app.modules.budgets.repository import BudgetRepository
 from app.modules.budgets.schemas import BudgetCreate, BudgetUpdate
@@ -15,6 +19,7 @@ from app.modules.lines.models import PowerLine
 from app.modules.lines.service import PowerLineService
 from app.modules.notifications.enums import NotificationType
 from app.modules.notifications.service import NotificationService
+from app.modules.telemetry.repository import TelemetryRepository
 
 
 class BudgetService:
@@ -25,10 +30,12 @@ class BudgetService:
         repo: BudgetRepository,
         line_service: PowerLineService,
         notification_service: NotificationService | None = None,
+        telemetry_repo: TelemetryRepository | None = None,
     ) -> None:
         self.repo = repo
         self.line_service = line_service
         self.notification_service = notification_service
+        self.telemetry_repo = telemetry_repo
 
     async def create_budget(self, user_id: uuid.UUID, data: BudgetCreate) -> Budget:
         """Встановлює місячний бюджет для обраної лінії живлення."""
@@ -100,8 +107,26 @@ class BudgetService:
         if not budget:
             return None
 
-        new_kwh = (budget.consumed_kwh + energy_delta_kwh).quantize(Decimal("0.0001"))
-        new_cost = (budget.accumulated_cost + cost_delta).quantize(Decimal("0.01"))
+        # Точний SQL-підрахунок місячної суми з telemetry_readings усуває похибку
+        # покрокового округлення до копійок (напр. 500 Вт * 5 с = 0.0030 грн/крок).
+        if self.telemetry_repo is not None:
+            tz = resolve_timezone(user_tz)
+            month_start_local = datetime(local_dt.year, local_dt.month, 1, tzinfo=tz)
+            next_year = local_dt.year + (1 if local_dt.month == 12 else 0)
+            next_month = 1 if local_dt.month == 12 else local_dt.month + 1
+            next_month_start_local = datetime(next_year, next_month, 1, tzinfo=tz)
+            raw_kwh, raw_cost = await self.telemetry_repo.get_period_totals(
+                power_line_id,
+                month_start_local.astimezone(UTC),
+                next_month_start_local.astimezone(UTC),
+            )
+            new_kwh = raw_kwh.quantize(Decimal("0.0001"))
+            new_cost = raw_cost.quantize(Decimal("0.01"))
+        else:
+            new_kwh = (budget.consumed_kwh + energy_delta_kwh).quantize(
+                Decimal("0.0001")
+            )
+            new_cost = (budget.accumulated_cost + cost_delta).quantize(Decimal("0.01"))
 
         days_in_month = calendar.monthrange(local_dt.year, local_dt.month)[1]
         elapsed_days = Decimal(max(1, local_dt.day))

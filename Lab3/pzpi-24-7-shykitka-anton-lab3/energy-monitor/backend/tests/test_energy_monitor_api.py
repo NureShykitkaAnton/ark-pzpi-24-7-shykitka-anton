@@ -1,9 +1,16 @@
 """Комплексне функціональне тестування БД та REST API системи EnergyMonitor (ЛР №2)."""
 
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import update
+
+from app.modules.users.enums import UserRole
+from app.modules.users.models import User
+from tests.conftest import TestSessionLocal
 
 
 @pytest.mark.asyncio
@@ -264,3 +271,203 @@ async def test_full_energy_monitor_workflow(async_client: AsyncClient) -> None:
     assert gdpr_resp.status_code == 200
     assert gdpr_resp.json()["profile"]["email"].startswith("anton.shykitka.")
     assert len(gdpr_resp.json()["checksum_sha256"]) == 64
+
+
+@pytest.mark.asyncio
+async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
+    async_client: AsyncClient,
+) -> None:
+    """Регресійний тест зауважень ЛР №3: 500 Вт × 5 с × 720 = 2.16 грн, обов'язковий SHA-256 імпорту та повний restore."""
+    suffix = uuid.uuid4().hex[:8]
+    email = f"admin.verify.{suffix}@nure.ua"
+
+    reg_resp = await async_client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "password": "StrongPassword123!",
+            "first_name": "Адмін",
+            "last_name": "Тест",
+            "locale": "uk",
+            "timezone": "Europe/Kyiv",
+        },
+    )
+    assert reg_resp.status_code == 201
+    token = reg_resp.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Підвищуємо тестового користувача до адміністратора для перевірки backup/restore
+    async with TestSessionLocal() as session:
+        await session.execute(
+            update(User)
+            .where(User.email == email)
+            .values(role=UserRole.ADMIN, is_superuser=True)
+        )
+        await session.commit()
+
+    tariff_resp = await async_client.post(
+        "/api/v1/tariffs",
+        headers=headers,
+        json={
+            "name": "Тестовий тариф 4.32",
+            "currency": "UAH",
+            "day_rate_per_kwh": "4.3200",
+            "night_multiplier": "0.5000",
+            "night_start_time": "23:00:00",
+            "night_end_time": "07:00:00",
+            "is_two_zone": True,
+            "is_default": True,
+        },
+    )
+    assert tariff_resp.status_code == 201
+    tariff_id = tariff_resp.json()["id"]
+
+    line_resp = await async_client.post(
+        "/api/v1/lines",
+        headers=headers,
+        json={
+            "name": "Лінія 500 Вт",
+            "device_uid": f"ESP32-RND-{suffix.upper()}",
+            "tariff_id": tariff_id,
+            "nominal_voltage": "230.00",
+            "max_current_limit": "25.00",
+            "spike_threshold_watts": "1500.00",
+            "sampling_interval_sec": 5,
+        },
+    )
+    assert line_resp.status_code == 201
+    line_id = line_resp.json()["id"]
+    device_token = line_resp.json()["device_api_token"]
+
+    budget_resp = await async_client.post(
+        "/api/v1/budgets",
+        headers=headers,
+        json={
+            "power_line_id": line_id,
+            "year": 2026,
+            "month": 11,
+            "limit_amount": "100.00",
+            "warn_threshold_pct": "80.00",
+        },
+    )
+    assert budget_resp.status_code == 201
+    budget_id = budget_resp.json()["id"]
+
+    # 1. Навантаження 500 Вт із кроком 5 с протягом 1 години (720 відліків = 2 пакети по 360)
+    # 10:00..11:00 UTC = 12:00..13:00 Europe/Kyiv (денна зона 4.32 грн/кВт·год)
+    base_ts = datetime(2026, 11, 10, 10, 0, 0, tzinfo=UTC)
+    for batch_idx in range(2):
+        samples = [
+            {
+                "recorded_at": (
+                    base_ts + timedelta(seconds=5 * (batch_idx * 360 + i))
+                ).isoformat(),
+                "voltage_rms": "230.00",
+                "current_rms": "2.174",
+                "active_power": "500.00",
+                "power_factor": "1.000",
+                "is_buffered": False,
+            }
+            for i in range(360)
+        ]
+        ing = await async_client.post(
+            "/api/v1/telemetry/ingest",
+            headers={"X-Device-Token": device_token},
+            json={"samples": samples},
+        )
+        assert ing.status_code == 201
+
+    # Очікуємо рівно 2.16 грн (а не 0.00 грн!)
+    budget_after = await async_client.get(
+        f"/api/v1/budgets/{budget_id}", headers=headers
+    )
+    assert budget_after.status_code == 200
+    assert Decimal(budget_after.json()["accumulated_cost"]) == Decimal("2.16")
+
+    summary_after = await async_client.get(
+        "/api/v1/telemetry/summary",
+        headers=headers,
+        params={"power_line_id": line_id},
+    )
+    assert summary_after.status_code == 200
+    assert summary_after.json()["total_readings"] == 720
+    assert Decimal(summary_after.json()["total_cost"]) == Decimal("2.16")
+
+    # 2. Перевірка обов'язковості SHA-256 при імпорті
+    export_resp = await async_client.get("/api/v1/admin/export", headers=headers)
+    assert export_resp.status_code == 200
+    bundle = export_resp.json()
+
+    # Без checksum_sha256 -> 422 Unprocessable Entity
+    bad_no_hash = await async_client.post(
+        "/api/v1/admin/import",
+        headers=headers,
+        json={"tariffs": bundle["tariffs"]},
+    )
+    assert bad_no_hash.status_code == 422
+
+    # Зіпсований checksum_sha256 -> 400 Bad Request
+    bad_wrong_hash = await async_client.post(
+        "/api/v1/admin/import",
+        headers=headers,
+        json={
+            "tariffs": bundle["tariffs"],
+            "power_lines": bundle["power_lines"],
+            "budgets": bundle["budgets"],
+            "checksum_sha256": "0" * 64,
+        },
+    )
+    assert bad_wrong_hash.status_code == 400
+
+    # Валідний SHA-256 -> 200 OK
+    ok_import = await async_client.post(
+        "/api/v1/admin/import",
+        headers=headers,
+        json={
+            "tariffs": bundle["tariffs"],
+            "power_lines": bundle["power_lines"],
+            "budgets": bundle["budgets"],
+            "checksum_sha256": bundle["checksum_sha256"],
+        },
+    )
+    assert ok_import.status_code == 200
+    assert ok_import.json()["integrity_verified"] is True
+
+    # 3. Повне резервне копіювання -> зміна даних -> повне відновлення (dry_run=False)
+    bkp_resp = await async_client.post("/api/v1/admin/backups", headers=headers)
+    assert bkp_resp.status_code == 201
+    backup_id = bkp_resp.json()["id"]
+
+    verify_resp = await async_client.post(
+        f"/api/v1/admin/backups/{backup_id}/verify", headers=headers
+    )
+    assert verify_resp.status_code == 200
+    assert verify_resp.json()["status"] == "VERIFIED"
+
+    # Псуємо назву тарифу та видаляємо бюджет, щоб перевірити реальне відновлення
+    patch_t = await async_client.patch(
+        f"/api/v1/tariffs/{tariff_id}",
+        headers=headers,
+        json={"name": "ЗІПСОВАНА НАЗВА"},
+    )
+    assert patch_t.status_code == 200
+    del_b = await async_client.delete(f"/api/v1/budgets/{budget_id}", headers=headers)
+    assert del_b.status_code == 204
+
+    restore_resp = await async_client.post(
+        f"/api/v1/admin/backups/{backup_id}/restore",
+        headers=headers,
+        json={"dry_run": False},
+    )
+    assert restore_resp.status_code == 200
+    assert restore_resp.json()["restored_records"]["tariffs"] >= 1
+    assert restore_resp.json()["restored_records"]["budgets"] >= 1
+
+    # Перевіряємо, що тариф повернув оригінальну назву, а видалений бюджет відновлено
+    t_restored = await async_client.get(f"/api/v1/tariffs/{tariff_id}", headers=headers)
+    assert t_restored.status_code == 200
+    assert t_restored.json()["name"] == "Тестовий тариф 4.32"
+
+    b_restored = await async_client.get(f"/api/v1/budgets/{budget_id}", headers=headers)
+    assert b_restored.status_code == 200
+    assert Decimal(b_restored.json()["accumulated_cost"]) == Decimal("2.16")

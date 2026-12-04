@@ -6681,20 +6681,19 @@
             "default": []
           },
           "checksum_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Checksum Sha256"
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 64,
+            "title": "Checksum Sha256",
+            "description": "Обов'язкова контрольна сума SHA-256 для верифікації цілісності пакета"
           }
         },
         "type": "object",
+        "required": [
+          "checksum_sha256"
+        ],
         "title": "SystemImportRequest",
-        "description": "Схема імпорту налаштувань із обов'язковою перевіркою цілісності."
+        "description": "Схема імпорту налаштувань із обов'язковою перевіркою цілісності SHA-256."
       },
       "SystemImportResponse": {
         "properties": {

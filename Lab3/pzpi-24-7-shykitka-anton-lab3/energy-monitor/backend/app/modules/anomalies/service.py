@@ -192,39 +192,27 @@ class AnomalyService:
         line = await self.line_service.get_user_line(power_line_id, user_id)
         currency = line.tariff.currency if line.tariff is not None else "UAH"
 
-        readings = (
-            await self.telemetry_repo.get_range_for_line(
-                power_line_id=power_line_id,
-                start_time=start_time,
-                end_time=end_time,
-                limit=5000,
-            )
-            if self.telemetry_repo is not None
-            else []
-        )
         anomalies = await self.repo.get_by_user(
             user_id=user_id, power_line_id=power_line_id, limit=100
         )
 
-        total_kwh = sum(
-            (r.energy_delta_kwh for r in readings), Decimal("0.000000")
-        ).quantize(Decimal("0.0001"))
-        day_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "DAY"),
-            Decimal("0.000000"),
-        ).quantize(Decimal("0.0001"))
-        night_kwh = sum(
-            (r.energy_delta_kwh for r in readings if r.tariff_zone == "NIGHT"),
-            Decimal("0.000000"),
-        ).quantize(Decimal("0.0001"))
-        total_cost = sum((r.cost_delta for r in readings), Decimal("0.0000")).quantize(
-            Decimal("0.01")
-        )
-        peak_power = (
-            max(r.active_power for r in readings).quantize(Decimal("0.01"))
-            if readings
-            else Decimal("0.00")
-        )
+        if self.telemetry_repo is not None:
+            stats = await self.telemetry_repo.get_summary_aggregates(
+                power_line_id=power_line_id,
+                start_time=start_time,
+                end_time=end_time,
+            )
+            total_kwh = stats.total_energy_kwh.quantize(Decimal("0.0001"))
+            day_kwh = stats.day_energy_kwh.quantize(Decimal("0.0001"))
+            night_kwh = stats.night_energy_kwh.quantize(Decimal("0.0001"))
+            total_cost = stats.total_cost.quantize(Decimal("0.01"))
+            peak_power = stats.peak_power_watts.quantize(Decimal("0.01"))
+        else:
+            total_kwh = Decimal("0.0000")
+            day_kwh = Decimal("0.0000")
+            night_kwh = Decimal("0.0000")
+            total_cost = Decimal("0.00")
+            peak_power = Decimal("0.00")
         night_pct = (
             ((night_kwh / total_kwh) * Decimal(100)).quantize(Decimal("0.1"))
             if total_kwh > 0

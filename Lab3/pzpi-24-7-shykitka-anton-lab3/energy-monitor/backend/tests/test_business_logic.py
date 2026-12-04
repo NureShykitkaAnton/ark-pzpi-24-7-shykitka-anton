@@ -4,6 +4,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from app.core.i18n import (
     build_anomaly_notification_message,
     build_budget_warning_message,
@@ -12,7 +15,7 @@ from app.core.i18n import (
     format_datetime_localized,
     to_user_local_time,
 )
-from app.modules.admin.schemas import CertificateGenerateRequest
+from app.modules.admin.schemas import CertificateGenerateRequest, SystemImportRequest
 from app.modules.admin.service import AdminService
 from app.modules.tariffs.models import Tariff
 from app.modules.tariffs.service import TariffService
@@ -133,3 +136,26 @@ def test_tls_certificate_generation_and_inspection(tmp_path: Path) -> None:
     assert len(inspected) == 1
     assert inspected[0].fingerprint_sha256 == generated.fingerprint_sha256
     assert "test.energymon.localhost" in inspected[0].subject
+
+
+def test_import_schema_requires_sha256() -> None:
+    """Перевіряє, що імпорт неможливий без обов'язкової 64-символьної SHA-256 суми."""
+    with pytest.raises(ValidationError):
+        SystemImportRequest(tariffs=[{"name": "Без суми"}])  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        SystemImportRequest(tariffs=[], checksum_sha256="short_invalid_hash")
+
+
+def test_sub_kopiyka_cost_accumulation_500w_5s_one_hour() -> None:
+    """Перевіряє відсутність втрати точності при 500 Вт із кроком 5 с за 1 годину (720 кроків = 2.16 грн)."""
+    power_w = Decimal(500)
+    dt_hours = Decimal(5) / Decimal(3600)
+    rate = Decimal("4.3200")
+
+    raw_kwh = (power_w / Decimal(1000)) * dt_hours
+    cost_delta = (raw_kwh * rate).quantize(Decimal("0.0001"))
+    assert cost_delta == Decimal("0.0030")
+
+    total_cost_1h = sum((cost_delta for _ in range(720)), Decimal("0.0000"))
+    assert total_cost_1h.quantize(Decimal("0.01")) == Decimal("2.16")
