@@ -24,6 +24,40 @@ constexpr int kMaxSamplingIntervalSec = 60;
 constexpr double kMinCalibrationFactor = 0.01;
 constexpr double kMaxCalibrationFactor = 500.0;
 
+// Довірений кореневий CA (ISRG Root X1) для перевірки TLS-сертифіката сервера за замовчуванням
+constexpr const char* kDefaultTrustedRootCaPem =
+    "-----BEGIN CERTIFICATE-----\n"
+    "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\n"
+    "-----END CERTIFICATE-----\n";
+
 /**
  * @brief Конфігурація вимірювального вузла ESP32 (зберігається в NVS-пам'яті).
  */
@@ -33,6 +67,7 @@ struct DeviceConfig {
     std::string wifi_password = "";
     std::string api_endpoint = "https://api.energymon.localhost/api/v1/telemetry/ingest";
     std::string device_api_token = "em_iot_demo_token_replace_me";
+    std::string trusted_ca_pem = kDefaultTrustedRootCaPem;
 
     int sampling_interval_sec = 5;
     double nominal_voltage = 230.0;
@@ -41,7 +76,12 @@ struct DeviceConfig {
     double voltage_calibration = 1.0;
     double current_calibration = 1.0;
     bool simulate_offline = false;
-    bool allow_insecure_tls = true;  // Для локального self-signed сертифіката Traefik / Wokwi
+    bool allow_insecure_tls = false;  // Перевірка TLS-сертифіката увімкнена за замовчуванням
+#ifdef ENERGYMON_WOKWI_SIM
+    bool simulation_mode = true;      // Режим програмного генератора Wokwi
+#else
+    bool simulation_mode = false;     // Режим реальних давачів АЦП (200 пар за 40 мс)
+#endif
 };
 
 /**
@@ -50,6 +90,7 @@ struct DeviceConfig {
 struct CliCommandResult {
     bool ok = true;
     bool config_changed = false;
+    bool wifi_changed = false;
     bool request_status = false;
     bool request_buffer_info = false;
     std::string message;
@@ -81,7 +122,9 @@ public:
             << "  spike_threshold_watts: " << cfg.spike_threshold_watts << " W\n"
             << "  voltage_calibration:   " << cfg.voltage_calibration << "\n"
             << "  current_calibration:   " << cfg.current_calibration << "\n"
-            << "  simulate_offline:      " << (cfg.simulate_offline ? "ON" : "OFF") << "\n";
+            << "  simulate_offline:      " << (cfg.simulate_offline ? "ON" : "OFF") << "\n"
+            << "  tls_verify:            " << (cfg.allow_insecure_tls ? "INSECURE" : "CA_VERIFIED") << "\n"
+            << "  acquisition_mode:      " << (cfg.simulation_mode ? "WOKWI_SIM" : "HARDWARE_ADC") << "\n";
         return oss.str();
     }
 
@@ -92,13 +135,14 @@ public:
                "  status                         - вивести поточний стан датчика і Wi-Fi\n"
                "  buffer                         - стан кільцевого RAM-буфера\n"
                "  set wifi <ssid> [password]     - задати параметри Wi-Fi\n"
-               "  set url <https://...>          - задати URL серверного API\n"
+               "  set url <https://...>          - задати HTTPS URL серверного API\n"
                "  set token <em_iot_...>         - задати X-Device-Token\n"
                "  set interval <1..60>           - задати інтервал опитування (сек)\n"
                "  set cal <v_cal> <i_cal>        - калібрувальні коефіцієнти U та I\n"
                "  set limits <i_max> <spike_w>   - ліміт струму (А) та поріг стрибка (Вт)\n"
+               "  set mode <hw|sim>              - режим АЦП давачів (hw) або симуляції Wokwi (sim)\n"
                "  offline <on|off>               - імітація обриву зв'язку для тесту буфера\n"
-               "  reset                          - скинути налаштування за замовчуванням\n";
+               "  reset                          - скинути налаштування та перепідключити Wi-Fi\n";
     }
 
     /**
@@ -113,36 +157,36 @@ public:
         }
 
         if (tokens.empty()) {
-            return {true, false, false, false, ""};
+            return {true, false, false, false, false, ""};
         }
 
         const std::string& cmd = tokens[0];
         if (cmd == "help") {
-            return {true, false, false, false, helpText()};
+            return {true, false, false, false, false, helpText()};
         }
         if (cmd == "config") {
-            return {true, false, false, false, formatConfigSummary(cfg)};
+            return {true, false, false, false, false, formatConfigSummary(cfg)};
         }
         if (cmd == "status") {
-            return {true, false, true, false, ""};
+            return {true, false, false, true, false, ""};
         }
         if (cmd == "buffer") {
-            return {true, false, false, true, ""};
+            return {true, false, false, false, true, ""};
         }
         if (cmd == "reset") {
             cfg = DeviceConfig{};
-            return {true, true, false, false, "Налаштування скинуто до значень за замовчуванням."};
+            return {true, true, true, false, false, "Налаштування скинуто до значень за замовчуванням."};
         }
         if (cmd == "offline" && tokens.size() >= 2) {
             if (tokens[1] == "on") {
                 cfg.simulate_offline = true;
-                return {true, true, false, false, "Режим імітації офлайн увімкнено (дані пишуться в RAM-буфер)."};
+                return {true, true, false, false, false, "Режим імітації офлайн увімкнено (дані пишуться в RAM-буфер)."};
             }
             if (tokens[1] == "off") {
                 cfg.simulate_offline = false;
-                return {true, true, false, false, "Режим імітації офлайн вимкнено (відновлення синхронізації)."};
+                return {true, true, false, false, false, "Режим імітації офлайн вимкнено (відновлення синхронізації)."};
             }
-            return {false, false, false, false, "Помилка: використовуйте 'offline on' або 'offline off'."};
+            return {false, false, false, false, false, "Помилка: використовуйте 'offline on' або 'offline off'."};
         }
 
         if (cmd == "set" && tokens.size() >= 3) {
@@ -150,32 +194,32 @@ public:
             if (key == "wifi") {
                 cfg.wifi_ssid = tokens[2];
                 cfg.wifi_password = (tokens.size() >= 4) ? tokens[3] : "";
-                return {true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
+                return {true, true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
             }
             if (key == "url") {
-                if (tokens[2].rfind("http://", 0) != 0 && tokens[2].rfind("https://", 0) != 0) {
-                    return {false, false, false, false, "Помилка: URL повинен починатися з https:// або http://"};
+                if (tokens[2].rfind("https://", 0) != 0) {
+                    return {false, false, false, false, false, "Помилка: дозволено лише захищений HTTPS URL (https://...)."};
                 }
                 cfg.api_endpoint = tokens[2];
-                return {true, true, false, false, "Оновлено URL API: " + cfg.api_endpoint};
+                return {true, true, false, false, false, "Оновлено URL API: " + cfg.api_endpoint};
             }
             if (key == "token") {
                 if (tokens[2].size() < 8) {
-                    return {false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
+                    return {false, false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
                 }
                 cfg.device_api_token = tokens[2];
-                return {true, true, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
+                return {true, true, false, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
             }
             if (key == "interval") {
                 try {
                     const int sec = std::stoi(tokens[2]);
                     if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
-                        return {false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
+                        return {false, false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
                     }
                     cfg.sampling_interval_sec = sec;
-                    return {true, true, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
+                    return {true, true, false, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
                 } catch (...) {
-                    return {false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
+                    return {false, false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
                 }
             }
             if (key == "cal" && tokens.size() >= 4) {
@@ -184,13 +228,13 @@ public:
                     const double i_cal = std::stod(tokens[3]);
                     if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
                         i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
-                        return {false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
+                        return {false, false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
                     }
                     cfg.voltage_calibration = v_cal;
                     cfg.current_calibration = i_cal;
-                    return {true, true, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
+                    return {true, true, false, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
                 } catch (...) {
-                    return {false, false, false, false, "Помилка: некоректні числа для калібрування."};
+                    return {false, false, false, false, false, "Помилка: некоректні числа для калібрування."};
                 }
             }
             if (key == "limits" && tokens.size() >= 4) {
@@ -198,18 +242,29 @@ public:
                     const double i_max = std::stod(tokens[2]);
                     const double spike_w = std::stod(tokens[3]);
                     if (i_max <= 0.0 || spike_w <= 0.0) {
-                        return {false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
+                        return {false, false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
                     }
                     cfg.max_current_limit = i_max;
                     cfg.spike_threshold_watts = spike_w;
-                    return {true, true, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
+                    return {true, true, false, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
                 } catch (...) {
-                    return {false, false, false, false, "Помилка: некоректні числа для лімітів."};
+                    return {false, false, false, false, false, "Помилка: некоректні числа для лімітів."};
                 }
+            }
+            if (key == "mode") {
+                if (tokens[2] == "hw") {
+                    cfg.simulation_mode = false;
+                    return {true, true, false, false, false, "Активовано режим реальних давачів АЦП (200 пар за 40 мс)."};
+                }
+                if (tokens[2] == "sim") {
+                    cfg.simulation_mode = true;
+                    return {true, true, false, false, false, "Активовано режим програмної симуляції Wokwi."};
+                }
+                return {false, false, false, false, false, "Помилка: використовуйте 'set mode hw' або 'set mode sim'."};
             }
         }
 
-        return {false, false, false, false, "Невідома команда. Введіть 'help' для перегляду списку команд."};
+        return {false, false, false, false, false, "Невідома команда. Введіть 'help' для перегляду списку команд."};
     }
 
 #ifdef ARDUINO
@@ -229,6 +284,7 @@ public:
         cfg.spike_threshold_watts = prefs.getDouble("spike_w", cfg.spike_threshold_watts);
         cfg.voltage_calibration = prefs.getDouble("v_cal", cfg.voltage_calibration);
         cfg.current_calibration = prefs.getDouble("i_cal", cfg.current_calibration);
+        cfg.simulation_mode = prefs.getBool("sim_mode", cfg.simulation_mode);
         prefs.end();
     }
 
@@ -248,6 +304,7 @@ public:
         prefs.putDouble("spike_w", cfg.spike_threshold_watts);
         prefs.putDouble("v_cal", cfg.voltage_calibration);
         prefs.putDouble("i_cal", cfg.current_calibration);
+        prefs.putBool("sim_mode", cfg.simulation_mode);
         prefs.end();
     }
 #endif

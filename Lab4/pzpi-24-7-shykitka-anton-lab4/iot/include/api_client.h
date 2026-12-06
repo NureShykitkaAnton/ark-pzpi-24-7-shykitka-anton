@@ -16,6 +16,7 @@
 
 #include "device_config.h"
 #include "energy_math.h"
+#include "ring_buffer.h"
 
 #ifdef ARDUINO
 #include <HTTPClient.h>
@@ -30,6 +31,27 @@ namespace energymon {
  */
 class TelemetryApiClient {
 public:
+    /**
+     * @brief Перевіряє, що URL використовує виключно захищений протокол HTTPS.
+     */
+    static bool isHttpsEndpoint(const std::string& url) {
+        return url.rfind("https://", 0) == 0;
+    }
+
+    /**
+     * @brief Перевіряє коректність TLS-конфігурації перед передачею токена X-Device-Token.
+     * @return 0 якщо конфігурація валідна, -3 якщо протокол не HTTPS, -4 якщо відсутній довірений CA.
+     */
+    static int validateTransportConfig(const DeviceConfig& cfg) {
+        if (!isHttpsEndpoint(cfg.api_endpoint)) {
+            return -3;
+        }
+        if (!cfg.allow_insecure_tls && cfg.trusted_ca_pem.empty()) {
+            return -4;
+        }
+        return 0;
+    }
+
     /**
      * @brief Форматує Unix timestamp (UTC) у стандарт ISO-8601 (YYYY-MM-DDTHH:MM:SSZ).
      */
@@ -84,8 +106,8 @@ public:
 
 #ifdef ARDUINO
     /**
-     * @brief Надсилає пакет вимірювань на сервер за протоколом HTTPS/HTTP із заголовком X-Device-Token.
-     * @return HTTP-код відповіді (201 при успішному прийомі) або від'ємне значення при помилці мережі.
+     * @brief Надсилає пакет вимірювань на сервер виключно за протоколом HTTPS із перевіркою CA.
+     * @return HTTP-код відповіді (200/201 при успішному прийомі) або від'ємне значення при помилці.
      */
     static int sendBatch(
         const DeviceConfig& cfg,
@@ -96,35 +118,23 @@ public:
             return -1;
         }
 
+        const int tls_status = validateTransportConfig(cfg);
+        if (tls_status != 0) {
+            return tls_status;
+        }
+
         const std::string payload = buildIngestPayloadJson(batch);
         HTTPClient http;
         http.setTimeout(5000);
 
-        bool began = false;
-        if (cfg.api_endpoint.rfind("https://", 0) == 0) {
-            WiFiClientSecure client;
-            if (cfg.allow_insecure_tls) {
-                client.setInsecure();
-            }
-            began = http.begin(client, cfg.api_endpoint.c_str());
-            if (!began) {
-                return -2;
-            }
-            http.addHeader("Content-Type", "application/json");
-            http.addHeader("X-Device-Token", cfg.device_api_token.c_str());
-            const int code = http.POST(
-                reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())),
-                payload.size()
-            );
-            if (code > 0) {
-                response_body_out = http.getString().c_str();
-            }
-            http.end();
-            return code;
+        WiFiClientSecure client;
+        if (cfg.allow_insecure_tls) {
+            client.setInsecure();
+        } else {
+            client.setCACert(cfg.trusted_ca_pem.c_str());
         }
 
-        began = http.begin(cfg.api_endpoint.c_str());
-        if (!began) {
+        if (!http.begin(client, cfg.api_endpoint.c_str())) {
             return -2;
         }
         http.addHeader("Content-Type", "application/json");
@@ -140,6 +150,82 @@ public:
         return code;
     }
 #endif
+};
+
+/**
+ * @brief Підсумок одного циклу доставки телеметрії (пряма передача, буферизація або досилання).
+ */
+enum class DeliveryOutcome {
+    DeliveredDirect,
+    BufferedAfterDirectFailure,
+    BufferedOffline,
+    SyncedFromBuffer,
+    BufferSyncFailed,
+};
+
+struct DeliveryReport {
+    DeliveryOutcome outcome = DeliveryOutcome::BufferedOffline;
+    int http_code = 0;
+    std::size_t delivered_count = 0;
+};
+
+/**
+ * @brief Координатор доставки та RAM-буферизації телеметрії (спільний для прошивки та unit-тестів).
+ */
+class TelemetryDeliveryCoordinator {
+public:
+    template <std::size_t Capacity, typename SendFn>
+    static DeliveryReport processMeasurement(
+        const DeviceConfig& cfg,
+        RingBuffer<EnergyMeasurement, Capacity>& buffer,
+        EnergyMeasurement& meas,
+        bool network_ready,
+        std::size_t max_batch_size,
+        SendFn&& send_fn
+    ) {
+        DeliveryReport report{};
+
+        // Випадок 1: мережа доступна і буфер порожній -> пряма доставка нового вимірювання
+        if (network_ready && buffer.isEmpty()) {
+            meas.is_buffered = false;
+            std::string response_body;
+            const int code = send_fn(cfg, std::vector<EnergyMeasurement>{meas}, response_body);
+            report.http_code = code;
+            if (code == 200 || code == 201) {
+                report.outcome = DeliveryOutcome::DeliveredDirect;
+                report.delivered_count = 1;
+                return report;
+            }
+            // Помилка доставки нового вимірювання -> позначаємо is_buffered=true і додаємо в RAM-буфер
+            meas.is_buffered = true;
+            buffer.push(meas);
+            report.outcome = DeliveryOutcome::BufferedAfterDirectFailure;
+            return report;
+        }
+
+        // Випадок 2: офлайн або в буфері вже є черга -> нове вимірювання стає в буфер з is_buffered=true
+        meas.is_buffered = true;
+        buffer.push(meas);
+
+        if (!network_ready) {
+            report.outcome = DeliveryOutcome::BufferedOffline;
+            return report;
+        }
+
+        // Спроба дослати батч із початку черги; при помилці записи залишаються в буфері без дублювання
+        const auto batch = buffer.peekBatch(max_batch_size);
+        std::string response_body;
+        const int code = send_fn(cfg, batch, response_body);
+        report.http_code = code;
+        if (code == 200 || code == 201) {
+            buffer.discardFront(batch.size());
+            report.outcome = DeliveryOutcome::SyncedFromBuffer;
+            report.delivered_count = batch.size();
+        } else {
+            report.outcome = DeliveryOutcome::BufferSyncFailed;
+        }
+        return report;
+    }
 };
 
 }  // namespace energymon

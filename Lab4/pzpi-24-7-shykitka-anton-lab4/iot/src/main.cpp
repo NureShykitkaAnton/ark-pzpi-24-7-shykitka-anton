@@ -27,7 +27,6 @@ constexpr int kPinLedWifi = 2;         // Зелений LED: підключен
 constexpr int kPinLedBuffer = 4;       // Жовтий LED: у RAM-буфері є несинхронізовані відліки
 constexpr int kPinLedAlert = 5;        // Червоний LED: стрибок потужності, перевантаження або напруга
 
-constexpr std::size_t kWaveformSamples = 200;
 constexpr std::size_t kMaxSyncBatchSize = 10;
 constexpr int64_t kFallbackEpochUtc = 1795996800;  // 2026-11-30T00:00:00Z
 
@@ -50,6 +49,8 @@ int64_t getCurrentEpochUtc() {
 
 void connectWifiAndSyncNtp() {
     WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true, true);
+    delay(100);
     WiFi.begin(g_config.wifi_ssid.c_str(), g_config.wifi_password.c_str());
     Serial.printf("[WiFi] Підключення до %s", g_config.wifi_ssid.c_str());
 
@@ -63,6 +64,7 @@ void connectWifiAndSyncNtp() {
     if (WiFi.status() == WL_CONNECTED) {
         Serial.printf("[WiFi] Підключено, IP: %s\n", WiFi.localIP().toString().c_str());
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        Serial.println("[NTP] Запущено синхронізацію часу UTC.");
     } else {
         Serial.println("[WiFi] Не вдалося підключитися. Активовано автономну буферизацію в RAM.");
     }
@@ -77,8 +79,33 @@ void updateStatusLeds(const energymon::EnergyMeasurement& last_meas, bool is_off
     digitalWrite(kPinLedAlert, has_alert ? HIGH : LOW);
 }
 
-energymon::EnergyMeasurement sampleAndCompute() {
-    // Зчитуємо аналогові входи АЦП (у Wokwi потенціометри задають рівень напруги 180..260 В та струму 0..30 А)
+void sampleHardwareAdcWaveforms(
+    std::vector<double>& u_wave, std::vector<double>& i_wave
+) {
+    u_wave.clear();
+    i_wave.clear();
+    u_wave.reserve(energymon::kAdcSamplesPerWindow);
+    i_wave.reserve(energymon::kAdcSamplesPerWindow);
+
+    // Зчитування 200 пар миттєвих відліків за 40 мс (крок 200 мкс = 2 періоди мережі 50 Гц)
+    const unsigned long start_us = micros();
+    for (std::size_t k = 0; k < energymon::kAdcSamplesPerWindow; ++k) {
+        const unsigned long target_us =
+            start_us + static_cast<unsigned long>(k) * energymon::kAdcSamplePeriodUs;
+        while (static_cast<long>(micros() - target_us) < 0) {
+            // Очікування точного моменту дискретизації
+        }
+        const int raw_u = analogRead(kPinVoltageAdc);
+        const int raw_i = analogRead(kPinCurrentAdc);
+        u_wave.push_back(energymon::EnergyMathProcessor::convertAdcCountsToVolts(raw_u));
+        i_wave.push_back(energymon::EnergyMathProcessor::convertAdcCountsToVolts(raw_i));
+    }
+}
+
+void sampleWokwiSimulationWaveforms(
+    std::vector<double>& u_wave, std::vector<double>& i_wave
+) {
+    // Окремий режим симуляції Wokwi: потенціометри задають рівень U_rms (180..260 В) та I_rms (0..30 А)
     const int raw_u_adc = analogRead(kPinVoltageAdc);
     const int raw_i_adc = analogRead(kPinCurrentAdc);
 
@@ -87,12 +114,20 @@ energymon::EnergyMeasurement sampleAndCompute() {
     const double target_i_rms =
         (static_cast<double>(raw_i_adc) / energymon::kAdcMaxValue) * 30.0;
 
-    // Імітуємо 2 повних періоди 50 Гц із типовим побутовим cos(phi) ≈ 0.98 (фазовий зсув 0.2 рад)
+    energymon::EnergyMathProcessor::synthesizeAcWaveforms(
+        target_u_rms, target_i_rms, 0.20, energymon::kAdcSamplesPerWindow, u_wave, i_wave
+    );
+}
+
+energymon::EnergyMeasurement sampleAndCompute() {
     std::vector<double> u_wave;
     std::vector<double> i_wave;
-    energymon::EnergyMathProcessor::synthesizeAcWaveforms(
-        target_u_rms, target_i_rms, 0.20, kWaveformSamples, u_wave, i_wave
-    );
+
+    if (g_config.simulation_mode) {
+        sampleWokwiSimulationWaveforms(u_wave, i_wave);
+    } else {
+        sampleHardwareAdcWaveforms(u_wave, i_wave);
+    }
 
     return energymon::EnergyMathProcessor::computeFromWaveforms(
         u_wave,
@@ -106,34 +141,6 @@ energymon::EnergyMeasurement sampleAndCompute() {
         getCurrentEpochUtc(),
         3  // Ковзне середнє з вікном 3 для цифрової фільтрації
     );
-}
-
-void syncBufferedMeasurements(bool is_offline) {
-    if (is_offline || WiFi.status() != WL_CONNECTED || g_ring_buffer.isEmpty()) {
-        return;
-    }
-
-    auto batch = g_ring_buffer.peekBatch(kMaxSyncBatchSize);
-    std::string response_body;
-    const int http_code =
-        energymon::TelemetryApiClient::sendBatch(g_config, batch, response_body);
-
-    if (http_code == 200 || http_code == 201) {
-        g_ring_buffer.discardFront(batch.size());
-        Serial.printf(
-            "[SYNC] Успішно доставлено %u відліків (HTTP %d). Залишок у RAM-буфері: %u\n",
-            static_cast<unsigned>(batch.size()),
-            http_code,
-            static_cast<unsigned>(g_ring_buffer.size())
-        );
-    } else {
-        Serial.printf(
-            "[SYNC] Помилка доставки (код %d). Записи збережено у RAM-буфері (%u/%u).\n",
-            http_code,
-            static_cast<unsigned>(g_ring_buffer.size()),
-            static_cast<unsigned>(g_ring_buffer.capacity())
-        );
-    }
 }
 
 void handleSerialCli() {
@@ -157,6 +164,10 @@ void handleSerialCli() {
         if (res.config_changed) {
             energymon::DeviceConfigManager::saveToNvs(g_config);
             Serial.println("[NVS] Налаштування збережено в енергонезалежну пам'ять.");
+        }
+        if (res.wifi_changed) {
+            Serial.println("[WiFi] Застосування нових параметрів Wi-Fi та повторна ініціалізація NTP...");
+            connectWifiAndSyncNtp();
         }
         if (res.request_status) {
             Serial.printf(
@@ -223,7 +234,19 @@ void loop() {
     g_previous_active_power = meas.active_power;
 
     const bool network_ready = (!is_offline) && (WiFi.status() == WL_CONNECTED);
-    meas.is_buffered = !network_ready;
+
+    const auto report = energymon::TelemetryDeliveryCoordinator::processMeasurement(
+        g_config,
+        g_ring_buffer,
+        meas,
+        network_ready,
+        kMaxSyncBatchSize,
+        [](const energymon::DeviceConfig& cfg,
+           const std::vector<energymon::EnergyMeasurement>& batch,
+           std::string& resp) {
+            return energymon::TelemetryApiClient::sendBatch(cfg, batch, resp);
+        }
+    );
 
     Serial.printf(
         "[MEAS] %s | U=%.2f V | I=%.3f A | P=%.2f W | cos(phi)=%.3f | buf=%s%s%s%s\n",
@@ -238,17 +261,41 @@ void loop() {
         meas.is_voltage_alert ? " [VOLTAGE_ALERT]" : ""
     );
 
-    if (network_ready && g_ring_buffer.isEmpty()) {
-        std::string resp;
-        const int code = energymon::TelemetryApiClient::sendBatch(g_config, {meas}, resp);
-        if (code != 200 && code != 201) {
-            meas.is_buffered = true;
-            g_ring_buffer.push(meas);
-            Serial.printf("[API] Сервер недоступний (код %d) -> збережено у RAM-буфер.\n", code);
-        }
-    } else {
-        g_ring_buffer.push(meas);
-        syncBufferedMeasurements(is_offline);
+    switch (report.outcome) {
+        case energymon::DeliveryOutcome::DeliveredDirect:
+            Serial.printf("[API] Пряма доставка HTTPS успішна (HTTP %d).\n", report.http_code);
+            break;
+        case energymon::DeliveryOutcome::BufferedAfterDirectFailure:
+            Serial.printf(
+                "[API] Помилка прямої доставки (код %d) -> запис збережено у RAM-буфер (%u/%u).\n",
+                report.http_code,
+                static_cast<unsigned>(g_ring_buffer.size()),
+                static_cast<unsigned>(g_ring_buffer.capacity())
+            );
+            break;
+        case energymon::DeliveryOutcome::BufferedOffline:
+            Serial.printf(
+                "[BUF] Офлайн-режим -> запис збережено у RAM-буфер (%u/%u).\n",
+                static_cast<unsigned>(g_ring_buffer.size()),
+                static_cast<unsigned>(g_ring_buffer.capacity())
+            );
+            break;
+        case energymon::DeliveryOutcome::SyncedFromBuffer:
+            Serial.printf(
+                "[SYNC] Доставлено %u буферизованих відліків (HTTP %d). Залишок: %u\n",
+                static_cast<unsigned>(report.delivered_count),
+                report.http_code,
+                static_cast<unsigned>(g_ring_buffer.size())
+            );
+            break;
+        case energymon::DeliveryOutcome::BufferSyncFailed:
+            Serial.printf(
+                "[SYNC] Помилка досилання буфера (код %d). Записи залишено в черзі (%u/%u).\n",
+                report.http_code,
+                static_cast<unsigned>(g_ring_buffer.size()),
+                static_cast<unsigned>(g_ring_buffer.capacity())
+            );
+            break;
     }
 
     updateStatusLeds(meas, is_offline);

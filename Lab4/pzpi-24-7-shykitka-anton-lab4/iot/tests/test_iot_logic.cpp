@@ -52,10 +52,51 @@ static void testRmsAndActivePowerMath() {
     // 3. Перевантаження струмом (> 25 А) та знижена напруга (< 207 В за ДСТУ EN 50160)
     EnergyMathProcessor::synthesizeAcWaveforms(195.0, 28.0, 0.0, 200, u_wave, i_wave);
     auto m3 = EnergyMathProcessor::computeFromWaveforms(
-        u_wave, i_wave, 1.0, 1.0, 1000.0, 800.0, 25.0, 230.0, 1795996810
+        u_wave, i_wave, 1.0, 1.0, 1000.0, 800.0, 25.0, 230.0, 1795996810, 3
     );
     assert(m3.is_overload == true);
     assert(m3.is_voltage_alert == true);
+
+    // 4. Перевірка цифрової фільтрації ковзним середнім із вікном 3 на зашумленому сигналі
+    const std::vector<double> noisy = {0.0, 9.0, 0.0, 9.0, 0.0, 9.0};
+    const auto smoothed = EnergyMathProcessor::applyMovingAverage(noisy, 3);
+    assert(smoothed.size() == noisy.size());
+    assert(approxEqual(smoothed[2], 3.0, 0.001));
+    assert(approxEqual(smoothed[3], 6.0, 0.001));
+    assert(approxEqual(smoothed[4], 3.0, 0.001));
+
+    // Згладжування з вікном 3 зменшує високочастотні викиди АЦП у розрахунку RMS
+    EnergyMathProcessor::synthesizeAcWaveforms(230.0, 10.0, 0.0, 200, u_wave, i_wave);
+    std::vector<double> u_noisy = u_wave;
+    for (std::size_t k = 0; k < u_noisy.size(); ++k) {
+        u_noisy[k] += (k % 2 == 0) ? 30.0 : -30.0;
+    }
+    auto m_raw = EnergyMathProcessor::computeFromWaveforms(
+        u_noisy, i_wave, 1.0, 1.0, 0.0, 800.0, 25.0, 230.0, 1795996815, 1
+    );
+    auto m_filt = EnergyMathProcessor::computeFromWaveforms(
+        u_noisy, i_wave, 1.0, 1.0, 0.0, 800.0, 25.0, 230.0, 1795996815, 3
+    );
+    assert(std::fabs(m_filt.voltage_rms - 230.0) < std::fabs(m_raw.voltage_rms - 230.0));
+
+    // 5. Перевірка перетворення 200 пар сирих 12-бітних відліків АЦП та калібрування
+    std::vector<double> adc_u;
+    std::vector<double> adc_i;
+    adc_u.reserve(kAdcSamplesPerWindow);
+    adc_i.reserve(kAdcSamplesPerWindow);
+    for (std::size_t k = 0; k < kAdcSamplesPerWindow; ++k) {
+        const double angle = (4.0 * kPi * static_cast<double>(k)) / static_cast<double>(kAdcSamplesPerWindow);
+        const int raw_u = static_cast<int>(std::lround(2048.0 + 1000.0 * std::sin(angle)));
+        const int raw_i = static_cast<int>(std::lround(2048.0 + 500.0 * std::sin(angle)));
+        adc_u.push_back(EnergyMathProcessor::convertAdcCountsToVolts(raw_u));
+        adc_i.push_back(EnergyMathProcessor::convertAdcCountsToVolts(raw_i));
+    }
+    auto m_hw = EnergyMathProcessor::computeFromWaveforms(
+        adc_u, adc_i, 403.5, 35.1, 0.0, 800.0, 25.0, 230.0, 1795996820, 3
+    );
+    assert(m_hw.voltage_rms > 220.0 && m_hw.voltage_rms < 240.0);
+    assert(m_hw.current_rms > 9.5 && m_hw.current_rms < 10.5);
+    assert(approxEqual(m_hw.power_factor, 1.0, 0.02));
 
     std::cout << "[PASS] testRmsAndActivePowerMath\n";
 }
@@ -114,18 +155,27 @@ static void testRingBufferOfflineStorageAndWrapAround() {
 
 static void testDeviceConfigCliAndValidation() {
     DeviceConfig cfg;
+    assert(cfg.allow_insecure_tls == false);
+    assert(!cfg.trusted_ca_pem.empty());
+
     auto r1 = DeviceConfigManager::applyCommand(cfg, "set wifi HomeNet SecretPass");
-    assert(r1.ok && r1.config_changed);
+    assert(r1.ok && r1.config_changed && r1.wifi_changed);
     assert(cfg.wifi_ssid == "HomeNet");
     assert(cfg.wifi_password == "SecretPass");
+
+    // HTTP заборонено для передачі X-Device-Token
+    auto r_http = DeviceConfigManager::applyCommand(
+        cfg, "set url http://insecure.example.com/api/v1/telemetry/ingest"
+    );
+    assert(!r_http.ok && !r_http.config_changed);
 
     auto r2 = DeviceConfigManager::applyCommand(
         cfg, "set url https://api.energymon.localhost/api/v1/telemetry/ingest"
     );
-    assert(r2.ok && r2.config_changed);
+    assert(r2.ok && r2.config_changed && !r2.wifi_changed);
 
     auto r3 = DeviceConfigManager::applyCommand(cfg, "set interval 10");
-    assert(r3.ok && cfg.sampling_interval_sec == 10);
+    assert(r3.ok && !r3.wifi_changed && cfg.sampling_interval_sec == 10);
 
     auto r_bad_interval = DeviceConfigManager::applyCommand(cfg, "set interval 500");
     assert(!r_bad_interval.ok);
@@ -134,16 +184,33 @@ static void testDeviceConfigCliAndValidation() {
     auto r_cal = DeviceConfigManager::applyCommand(cfg, "set cal 1.02 0.98");
     assert(r_cal.ok && approxEqual(cfg.voltage_calibration, 1.02, 0.001));
 
+    auto r_mode_sim = DeviceConfigManager::applyCommand(cfg, "set mode sim");
+    assert(r_mode_sim.ok && cfg.simulation_mode == true);
+    auto r_mode_hw = DeviceConfigManager::applyCommand(cfg, "set mode hw");
+    assert(r_mode_hw.ok && cfg.simulation_mode == false);
+
     auto r_off = DeviceConfigManager::applyCommand(cfg, "offline on");
     assert(r_off.ok && cfg.simulate_offline == true);
 
     auto r_reset = DeviceConfigManager::applyCommand(cfg, "reset");
-    assert(r_reset.ok && cfg.sampling_interval_sec == 5 && !cfg.simulate_offline);
+    assert(r_reset.ok && r_reset.wifi_changed && cfg.sampling_interval_sec == 5 && !cfg.simulate_offline);
 
     std::cout << "[PASS] testDeviceConfigCliAndValidation\n";
 }
 
-static void testJsonPayloadCompatibilityWithFastApi() {
+static void testTlsTransportValidationAndJsonPayload() {
+    DeviceConfig cfg;
+    assert(TelemetryApiClient::isHttpsEndpoint(cfg.api_endpoint) == true);
+    assert(TelemetryApiClient::validateTransportConfig(cfg) == 0);
+
+    cfg.api_endpoint = "http://plain.example.com/api/v1/telemetry/ingest";
+    assert(TelemetryApiClient::isHttpsEndpoint(cfg.api_endpoint) == false);
+    assert(TelemetryApiClient::validateTransportConfig(cfg) == -3);
+
+    cfg.api_endpoint = "https://api.energymon.localhost/api/v1/telemetry/ingest";
+    cfg.trusted_ca_pem.clear();
+    assert(TelemetryApiClient::validateTransportConfig(cfg) == -4);
+
     EnergyMeasurement s{};
     s.epoch_utc = 1795996800;  // 2026-11-30T00:00:00Z
     s.voltage_rms = 229.50;
@@ -164,14 +231,92 @@ static void testJsonPayloadCompatibilityWithFastApi() {
     assert(json.find("\"power_factor\":0.980") != std::string::npos);
     assert(json.find("\"is_buffered\":true") != std::string::npos);
 
-    std::cout << "[PASS] testJsonPayloadCompatibilityWithFastApi\n";
+    std::cout << "[PASS] testTlsTransportValidationAndJsonPayload\n";
+}
+
+static void testDeliveryErrorsRetryAndBufferedFlag() {
+    DeviceConfig cfg;
+    RingBuffer<EnergyMeasurement, 10> buf;
+    std::vector<EnergyMeasurement> delivered_on_server;
+    int next_http_code = 201;
+
+    auto mock_send = [&](const DeviceConfig&,
+                         const std::vector<EnergyMeasurement>& batch,
+                         std::string&) -> int {
+        if (next_http_code == 200 || next_http_code == 201) {
+            for (const auto& item : batch) {
+                delivered_on_server.push_back(item);
+            }
+        }
+        return next_http_code;
+    };
+
+    // 1. Пряма доставка при порожньому буфері -> is_buffered == false
+    EnergyMeasurement m1{};
+    m1.epoch_utc = 1000;
+    m1.active_power = 500.0;
+    auto rep1 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m1, true, 5, mock_send);
+    assert(rep1.outcome == DeliveryOutcome::DeliveredDirect);
+    assert(buf.isEmpty());
+    assert(delivered_on_server.size() == 1);
+    assert(delivered_on_server[0].is_buffered == false);
+
+    // 2. Помилка HTTP 500 при прямій доставці -> збереження в буфер із is_buffered == true
+    next_http_code = 500;
+    EnergyMeasurement m2{};
+    m2.epoch_utc = 1005;
+    m2.active_power = 600.0;
+    auto rep2 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m2, true, 5, mock_send);
+    assert(rep2.outcome == DeliveryOutcome::BufferedAfterDirectFailure);
+    assert(rep2.http_code == 500);
+    assert(m2.is_buffered == true);
+    assert(buf.size() == 1);
+
+    // 3. Офлайн-вимірювання -> додається в буфер із is_buffered == true
+    EnergyMeasurement m3{};
+    m3.epoch_utc = 1010;
+    m3.active_power = 700.0;
+    auto rep3 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m3, false, 5, mock_send);
+    assert(rep3.outcome == DeliveryOutcome::BufferedOffline);
+    assert(m3.is_buffered == true);
+    assert(buf.size() == 2);
+
+    // 4. Зв'язок відновився, але сервер повернув HTTP 503 -> нове m4 стає в чергу з is_buffered == true,
+    //    а попередні записи залишаються в буфері без дублювання (усього 3 записи: m2, m3, m4)
+    next_http_code = 503;
+    EnergyMeasurement m4{};
+    m4.epoch_utc = 1015;
+    m4.active_power = 800.0;
+    auto rep4 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m4, true, 5, mock_send);
+    assert(rep4.outcome == DeliveryOutcome::BufferSyncFailed);
+    assert(m4.is_buffered == true);
+    assert(buf.size() == 3);
+
+    // 5. Сервер повернув HTTP 201 -> m5 стає в чергу з is_buffered == true, усі 4 записи (m2..m5)
+    //    доставляються пакетом у FIFO-порядку без втрат та з is_buffered == true
+    next_http_code = 201;
+    EnergyMeasurement m5{};
+    m5.epoch_utc = 1020;
+    m5.active_power = 900.0;
+    auto rep5 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m5, true, 10, mock_send);
+    assert(rep5.outcome == DeliveryOutcome::SyncedFromBuffer);
+    assert(rep5.delivered_count == 4);
+    assert(buf.isEmpty());
+    assert(delivered_on_server.size() == 5);
+    assert(delivered_on_server[1].epoch_utc == 1005 && delivered_on_server[1].is_buffered == true);
+    assert(delivered_on_server[2].epoch_utc == 1010 && delivered_on_server[2].is_buffered == true);
+    assert(delivered_on_server[3].epoch_utc == 1015 && delivered_on_server[3].is_buffered == true);
+    assert(delivered_on_server[4].epoch_utc == 1020 && delivered_on_server[4].is_buffered == true);
+
+    std::cout << "[PASS] testDeliveryErrorsRetryAndBufferedFlag\n";
 }
 
 int main() {
     testRmsAndActivePowerMath();
     testRingBufferOfflineStorageAndWrapAround();
     testDeviceConfigCliAndValidation();
-    testJsonPayloadCompatibilityWithFastApi();
-    std::cout << "All 4 IoT C++ test suites passed!\n";
+    testTlsTransportValidationAndJsonPayload();
+    testDeliveryErrorsRetryAndBufferedFlag();
+    std::cout << "All 5 IoT C++ test suites passed!\n";
     return 0;
 }

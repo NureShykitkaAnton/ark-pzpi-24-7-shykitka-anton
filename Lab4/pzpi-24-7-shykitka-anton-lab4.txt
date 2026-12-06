@@ -41,7 +41,7 @@
 1) include/energy_math.h (див. Додаток А, лістинг А.1): чиста математична бізнес-логіка (видалення постійної складової DC-offset, фільтр ковзного середнього, розрахунок діючих значень напруги U_rms та струму I_rms, активної потужності P, повної потужності S, коефіцієнта потужності cos(phi) та локальних ознак аномалій);
 2) include/ring_buffer.h (див. Додаток А, лістинг А.2): шаблонний кільцевий буфер фіксованої ємності в RAM (RingBuffer<EnergyMeasurement, 180>) без динамічного виділення пам'яті, що запобігає фрагментації купи мікроконтролера;
 3) include/device_config.h (див. Додаток Б, лістинг Б.1): структура параметрів DeviceConfig, валідація меж, збереження та завантаження в енергонезалежній пам'яті NVS (Preferences), а також парсер команд інтерактивної консолі Serial CLI;
-4) include/api_client.h та src/main.cpp (див. Додаток Б, лістинги Б.2 та Б.3): форматування часових міток UTC за стандартом ISO-8601, серіалізація пакетів JSON у форматі TelemetryIngestRequest серверної частини, HTTPS-передача через WiFiClientSecure + HTTPClient із заголовком X-Device-Token та керування світлодіодною індикацією стану вузла.
+4) include/api_client.h та src/main.cpp (див. Додаток Б, лістинги Б.2 та Б.3): форматування часових міток UTC за стандартом ISO-8601, серіалізація пакетів JSON у форматі TelemetryIngestRequest серверної частини, захищена HTTPS-передача через WiFiClientSecure із перевіркою довіреного кореневого CA (передача токена через незахищений HTTP заборонена), координатор доставки TelemetryDeliveryCoordinator, розділення апаратного зчитування 200 пар АЦП за 40 мс та режиму симуляції Wokwi, а також керування світлодіодною індикацією стану вузла.
 Таблиця 2.1 – Призначення виводів (GPIO) мікроконтролера ESP32 у схемі Wokwi (diagram.json)
 
 Пін ESP32 | Підключений компонент | Призначення в системі
@@ -54,128 +54,134 @@ GPIO 4 (OUTPUT) | Жовтий світлодіод (RAM Buffer) | Індика�
 GPIO 5 (OUTPUT) | Червоний світлодіод (Alert) | Індикація локального стрибка потужності, перевантаження чи відхилення напруги
 
 2.2 Розробка UML-діаграми прецедентів для IoT-клієнта
-Для формалізації функціональних вимог до вбудованого програмного забезпечення побудовано UML-діаграму прецедентів IoT-клієнта, яка охоплює чотири зовнішні актори (Користувач/Монтажник, Давачі АЦП ZMPT101B та SCT-013, NTP-сервер та Серверна частина FastAPI REST API) і десять прецедентів використання (UC-1..UC-10). Прецеденти налаштування мережі й калібрування (UC-1, UC-2) обов'язково включають («include») збереження параметрів у NVS (UC-7). Основний прецедент математичної обробки (UC-5) включає цифрову фільтрацію (UC-4), локальну діагностику аномалій та світлодіодну індикацію (UC-6) і передачу JSON через HTTPS (UC-9), яка своєю чергою потребує синхронізації UTC через NTP (UC-8) та розширюється («extend») буферизацією в RAM (UC-10) у разі втрати зв'язку. Діаграму прецедентів наведено на рисунку 2.1.
+Для формалізації функціональних вимог до вбудованого програмного забезпечення побудовано UML-діаграму прецедентів IoT-клієнта, яка охоплює чотири зовнішні актори (Користувач/Монтажник, Давачі АЦП ZMPT101B та SCT-013, NTP-сервер та Серверна частина FastAPI REST API) і одинадцять прецедентів використання (UC-1..UC-11). Прецеденти налаштування мережі й калібрування (UC-1, UC-2) включають («include») збереження параметрів у NVS (UC-7), а зміна параметрів Wi-Fi або скидання налаштувань розширюється («extend») перепідключенням Wi-Fi та синхронізацією часу UTC через NTP (UC-8), відокремленою від кожного окремого надсилання телеметрії. Автономне обчислення параметрів (UC-5) включає зчитування 200 пар АЦП із фільтрацією (UC-4) та локальну діагностику аномалій із LED-індикацією (UC-6) і може виконуватися повністю офлайн. Пряма HTTPS-передача з перевіркою CA (UC-9) розширює UC-5 лише при активній мережі й порожньому буфері, тоді як буферизація у RAM (UC-10) та пакетне досилання черги після відновлення зв'язку (UC-11) подано як окремі сценарії. Діаграму прецедентів наведено на рисунку 2.1.
 
 Рисунок 2.1 – UML-діаграма прецедентів IoT-клієнта «EnergyMonitor» (ESP32)
 2.3 Розробка бізнес-логіки (математичної обробки даних) та функцій налаштування IoT-клієнта
 Математична бізнес-логіка в модулі include/energy_math.h виконується локально на мікроконтролері ESP32 над вибіркою N = 200 миттєвих відліків, що охоплюють рівно два повних періоди промислової частоти 50 Гц (40 мс). На першому етапі метод removeDcOffset усуває постійну складову зміщення середньої точки АЦП (1,65 В), після чого метод applyMovingAverage виконує цифрове згладжування високочастотних шумів. Далі обчислюються середньоквадратичні значення напруги U_rms = sqrt((1/N) * sum(u_k^2)), струму I_rms = sqrt((1/N) * sum(i_k^2)), активна потужність P = (1/N) * sum(u_k * i_k), повна потужність S = U_rms * I_rms та коефіцієнт потужності cos(phi) = clamp(P / S, 0, 1). Для струмів нижче порогу шуму 0,05 А застосовується відсікання холостого ходу. Фрагмент обчислення RMS та активної потужності наведено в лістингу 2.1.
-Лістинг 2.1 – Фрагмент обчислення RMS, активної потужності та cos(phi) (iot/include/energy_math.h, рядки 134–176)
-134         int64_t epoch_utc,
-135         std::size_t filter_window = 1
-136     ) {
-137         EnergyMeasurement result{};
-138         result.epoch_utc = epoch_utc;
-139 
-140         const std::size_t n =
-141             std::min(raw_voltage_samples.size(), raw_current_samples.size());
-142         if (n == 0) {
-143             return result;
-144         }
-145 
-146         std::vector<double> u_centered = removeDcOffset(raw_voltage_samples);
-147         std::vector<double> i_centered = removeDcOffset(raw_current_samples);
-148         if (filter_window > 1) {
-149             u_centered = applyMovingAverage(u_centered, filter_window);
-150             i_centered = applyMovingAverage(i_centered, filter_window);
-151         }
-152 
-153         double sum_u_sq = 0.0;
-154         double sum_i_sq = 0.0;
-155         double sum_p = 0.0;
-156 
-157         for (std::size_t k = 0; k < n; ++k) {
-158             const double u_k = u_centered[k] * voltage_calibration;
-159             const double i_k = i_centered[k] * current_calibration;
-160             sum_u_sq += u_k * u_k;
-161             sum_i_sq += i_k * i_k;
-162             sum_p += u_k * i_k;
-163         }
-164 
-165         const double count = static_cast<double>(n);
-166         result.voltage_rms = std::sqrt(sum_u_sq / count);
-167         result.current_rms = std::sqrt(sum_i_sq / count);
-168 
-169         if (result.current_rms < kCurrentNoiseFloorAmps) {
-170             result.current_rms = 0.0;
-171             result.active_power = 0.0;
-172             result.apparent_power = 0.0;
-173             result.power_factor = 1.0;
-174         } else {
-175             result.active_power = std::max(0.0, sum_p / count);
-176             result.apparent_power = result.voltage_rms * result.current_rms;
-Для захисту від втрати даних при тимчасовому зникненні Wi-Fi або недоступності сервера (вимоги MF-3, BR-3, LE-3 Vision & Scope) у модулі include/ring_buffer.h реалізовано кільцевий буфер RingBuffer ємністю 180 записів, що забезпечує 15 хвилин автономного накопичення при стандартному інтервалі опитування 5 секунд. Після відновлення зв'язку прошивка зчитує накопичені відліки порціями по 10 елементів (метод peekBatch) і видаляє їх із буфера (discardFront) лише після отримання підтвердження HTTP 200 або HTTP 201 від серверного маршруту POST /api/v1/telemetry/ingest.
-Функції налаштування IoT-клієнта реалізовано в модулі include/device_config.h через інтерактивний інтерфейс командного рядка Serial CLI (115200 бод) із автоматичним збереженням валідних змін у NVS-пам'ять ESP32 (Preferences). Перелік підтримуваних команд налаштування наведено в таблиці 2.2, а фрагмент валідації та застосування команд наведено в лістингу 2.2.
+Лістинг 2.1 – Фрагмент обчислення RMS, активної потужності та cos(phi) (iot/include/energy_math.h, рядки 144–186)
+144         int64_t epoch_utc,
+145         std::size_t filter_window = 1
+146     ) {
+147         EnergyMeasurement result{};
+148         result.epoch_utc = epoch_utc;
+149 
+150         const std::size_t n =
+151             std::min(raw_voltage_samples.size(), raw_current_samples.size());
+152         if (n == 0) {
+153             return result;
+154         }
+155 
+156         std::vector<double> u_centered = removeDcOffset(raw_voltage_samples);
+157         std::vector<double> i_centered = removeDcOffset(raw_current_samples);
+158         if (filter_window > 1) {
+159             u_centered = applyMovingAverage(u_centered, filter_window);
+160             i_centered = applyMovingAverage(i_centered, filter_window);
+161         }
+162 
+163         double sum_u_sq = 0.0;
+164         double sum_i_sq = 0.0;
+165         double sum_p = 0.0;
+166 
+167         for (std::size_t k = 0; k < n; ++k) {
+168             const double u_k = u_centered[k] * voltage_calibration;
+169             const double i_k = i_centered[k] * current_calibration;
+170             sum_u_sq += u_k * u_k;
+171             sum_i_sq += i_k * i_k;
+172             sum_p += u_k * i_k;
+173         }
+174 
+175         const double count = static_cast<double>(n);
+176         result.voltage_rms = std::sqrt(sum_u_sq / count);
+177         result.current_rms = std::sqrt(sum_i_sq / count);
+178 
+179         if (result.current_rms < kCurrentNoiseFloorAmps) {
+180             result.current_rms = 0.0;
+181             result.active_power = 0.0;
+182             result.apparent_power = 0.0;
+183             result.power_factor = 1.0;
+184         } else {
+185             result.active_power = std::max(0.0, sum_p / count);
+186             result.apparent_power = result.voltage_rms * result.current_rms;
+У прошивці розділено апаратний режим роботи з реальними давачами (sampleHardwareAdcWaveforms, зчитування 200 пар миттєвих відліків АЦП із кроком 200 мкс за 40 мс та подальшим калібруванням) і окремий режим програмної симуляції Wokwi (sampleWokwiSimulationWaveforms, активується через прапорець компіляції ENERGYMON_WOKWI_SIM або команду set mode sim). Для захисту від втрати даних при тимчасовому зникненні Wi-Fi або помилках сервера (вимоги MF-3, BR-3, LE-3) у модулях include/ring_buffer.h та include/api_client.h реалізовано кільцевий RAM-буфер ємністю 180 записів і координатор доставки TelemetryDeliveryCoordinator. Усі записи, що потрапляють до RAM-буфера (включно з новими вимірюваннями, які стають у чергу після відновлення зв'язку), отримують ознаку is_buffered = true. При помилці доставки нового відліку він зберігається в буфері, а при помилці досилання пакета з буфера записи залишаються в черзі для повторної спроби без повторного додавання та видаляються (discardFront) лише після підтвердження HTTP 200 або HTTP 201.
+Функції налаштування IoT-клієнта реалізовано в модулі include/device_config.h через інтерактивний інтерфейс командного рядка Serial CLI (115200 бод) із автоматичним збереженням валідних змін у NVS-пам'ять ESP32 (Preferences). Після команд set wifi та reset прошивка негайно виконує перепідключення Wi-Fi та повторну ініціалізацію NTP. Команда set url приймає виключно захищені HTTPS адреси. Перелік підтримуваних команд налаштування наведено в таблиці 2.2, а фрагмент валідації та застосування команд наведено в лістингу 2.2.
 Таблиця 2.2 – Команди налаштування та діагностики IoT-клієнта через Serial CLI
 
 Команда | Параметри | Призначення
 --------------------------------------------------------------------------------
 help / config | без параметрів | Виведення довідки або поточної конфігурації (з маскуванням токена)
 status / buffer | без параметрів | Діагностика Wi-Fi, останньої потужності та заповнення RAM-буфера
-set wifi | <ssid> [password] | Налаштування параметрів підключення до домашньої мережі Wi-Fi
-set url | <https://...> | Задання адреси серверного Web API (/api/v1/telemetry/ingest)
+set wifi | <ssid> [password] | Оновлення Wi-Fi з негайним перепідключенням і повторною синхронізацією NTP
+set url | <https://...> | Задання захищеної HTTPS адреси серверного Web API (HTTP заборонено)
 set token | <em_iot_...> | Встановлення секретного ключа X-Device-Token для автентифікації ESP32
 set interval | <1..60> | Налаштування інтервалу вимірювання та відправки (у секундах)
 set cal | <v_cal> <i_cal> | Калібрування коефіцієнтів трансформації давачів напруги і струму
 set limits | <i_max> <spike_w> | Встановлення локальних порогів перевантаження (А) та стрибка (Вт)
+set mode | <hw|sim> | Перемикання між реальними давачами АЦП (hw) і симуляцією Wokwi (sim)
 offline | <on|off> | Програмна імітація обриву зв'язку для перевірки RAM-буфера
-reset | без параметрів | Скидання параметрів у NVS до заводських значень за замовчуванням
+reset | без параметрів | Скидання параметрів у NVS із перепідключенням Wi-Fi та NTP
 
-Лістинг 2.2 – Фрагмент обробки та валідації команд налаштування (iot/include/device_config.h, рядки 138–178)
-138                 cfg.simulate_offline = true;
-139                 return {true, true, false, false, "Режим імітації офлайн увімкнено (дані пишуться в RAM-буфер)."};
-140             }
-141             if (tokens[1] == "off") {
-142                 cfg.simulate_offline = false;
-143                 return {true, true, false, false, "Режим імітації офлайн вимкнено (відновлення синхронізації)."};
-144             }
-145             return {false, false, false, false, "Помилка: використовуйте 'offline on' або 'offline off'."};
-146         }
-147 
-148         if (cmd == "set" && tokens.size() >= 3) {
-149             const std::string& key = tokens[1];
-150             if (key == "wifi") {
-151                 cfg.wifi_ssid = tokens[2];
-152                 cfg.wifi_password = (tokens.size() >= 4) ? tokens[3] : "";
-153                 return {true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
-154             }
-155             if (key == "url") {
-156                 if (tokens[2].rfind("http://", 0) != 0 && tokens[2].rfind("https://", 0) != 0) {
-157                     return {false, false, false, false, "Помилка: URL повинен починатися з https:// або http://"};
-158                 }
-159                 cfg.api_endpoint = tokens[2];
-160                 return {true, true, false, false, "Оновлено URL API: " + cfg.api_endpoint};
-161             }
-162             if (key == "token") {
-163                 if (tokens[2].size() < 8) {
-164                     return {false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
-165                 }
-166                 cfg.device_api_token = tokens[2];
-167                 return {true, true, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
-168             }
-169             if (key == "interval") {
-170                 try {
-171                     const int sec = std::stoi(tokens[2]);
-172                     if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
-173                         return {false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
-174                     }
-175                     cfg.sampling_interval_sec = sec;
-176                     return {true, true, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
-177                 } catch (...) {
-178                     return {false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
+Лістинг 2.2 – Фрагмент обробки та валідації команд налаштування (iot/include/device_config.h, рядки 192–236)
+192         if (cmd == "set" && tokens.size() >= 3) {
+193             const std::string& key = tokens[1];
+194             if (key == "wifi") {
+195                 cfg.wifi_ssid = tokens[2];
+196                 cfg.wifi_password = (tokens.size() >= 4) ? tokens[3] : "";
+197                 return {true, true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
+198             }
+199             if (key == "url") {
+200                 if (tokens[2].rfind("https://", 0) != 0) {
+201                     return {false, false, false, false, false, "Помилка: дозволено лише захищений HTTPS URL (https://...)."};
+202                 }
+203                 cfg.api_endpoint = tokens[2];
+204                 return {true, true, false, false, false, "Оновлено URL API: " + cfg.api_endpoint};
+205             }
+206             if (key == "token") {
+207                 if (tokens[2].size() < 8) {
+208                     return {false, false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
+209                 }
+210                 cfg.device_api_token = tokens[2];
+211                 return {true, true, false, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
+212             }
+213             if (key == "interval") {
+214                 try {
+215                     const int sec = std::stoi(tokens[2]);
+216                     if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
+217                         return {false, false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
+218                     }
+219                     cfg.sampling_interval_sec = sec;
+220                     return {true, true, false, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
+221                 } catch (...) {
+222                     return {false, false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
+223                 }
+224             }
+225             if (key == "cal" && tokens.size() >= 4) {
+226                 try {
+227                     const double v_cal = std::stod(tokens[2]);
+228                     const double i_cal = std::stod(tokens[3]);
+229                     if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
+230                         i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
+231                         return {false, false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
+232                     }
+233                     cfg.voltage_calibration = v_cal;
+234                     cfg.current_calibration = i_cal;
+235                     return {true, true, false, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
+236                 } catch (...) {
 2.4 Розробка UML-діаграми діяльності для IoT-клієнта
-Для відображення життєвого циклу прошивки ESP32 розроблено UML-діаграму діяльності IoT-клієнта з трьома функціональними доріжками: «Користувач / Давачі АЦП», «Мікроконтролер ESP32 (C++17 Firmware)» та «Пам'ять та зовнішні сервіси». Діаграма ілюструє етапи старту й завантаження конфігурації з NVS, підключення до Wi-Fi і NTP, обробку команд Serial CLI, періодичне зчитування АЦП, цифрову фільтрацію та розрахунок RMS/активної потужності, оновлення світлодіодів, а також галуження між прямою HTTPS-доставкою та буферизацією у кільцевому RAM-буфері з подальшою пакетною синхронізацією. Діаграму діяльності наведено на рисунку 2.2.
+Для відображення життєвого циклу прошивки ESP32 розроблено UML-діаграму діяльності IoT-клієнта з трьома функціональними доріжками: «Користувач / Давачі АЦП», «Мікроконтролер ESP32 (C++17 Firmware)» та «Пам'ять та зовнішні сервіси». Діаграма ілюструє етапи старту й завантаження конфігурації з NVS, підключення до Wi-Fi і NTP, обробку команд Serial CLI (із перепідключенням Wi-Fi та NTP при set wifi або reset) з явним вузлом злиття (merge) перед очікуванням інтервалу опитування, зчитування 200 пар АЦП за 40 мс, цифрову фільтрацію (вікно 3) та розрахунок RMS/активної потужності, оновлення світлодіодів, а також чітко розділені сценарії доставки: пряму HTTPS-передачу нового відліку при порожньому буфері (з додаванням у буфер при помилці) та пакетне досилання з буфера (із залишенням записів у черзі без повторного додавання при помилці). Усі альтернативні шляхи об'єднуються через явний вузол злиття (merge) перед поверненням на початок циклу loop(). Діаграму діяльності наведено на рисунку 2.2.
 
 Рисунок 2.2 – UML-діаграма діяльності IoT-клієнта «EnergyMonitor» (ESP32)
 2.5 Перевірка роботи IoT-клієнта
-Перевірку коректності бізнес-логіки, кільцевого буфера, функцій налаштування та сумісності протоколу обміну із сервером виконано за допомогою автоматизованого набору модульних тестів iot/tests/test_iot_logic.cpp (див. Додаток В, лістинг В.1). Компіляцію виконано компілятором MSVC C++17 із максимальним рівнем попереджень (/std:c++17 /W4), попереджень або помилок збірки не виявлено.
-Під час виконання скомпільованого тестового набору успішно пройдено всі 4 групи перевірок:
-1) testRmsAndActivePowerMath: підтверджено точність обчислення U_rms = 230 В, I_rms = 10 А, активної потужності P = 2300 Вт при cos(phi) = 1,0 та P = 1150 Вт при фазовому зсуві pi/3 (cos(phi) = 0,5), а також коректне спрацьовування прапорців стрибка потужності, перевантаження понад 25 А та відхилення напруги нижче 207 В;
+Перевірку коректності бізнес-логіки, кільцевого буфера, функцій налаштування, TLS-валідації та сценаріїв доставки виконано за допомогою автоматизованого набору модульних тестів iot/tests/test_iot_logic.cpp (див. Додаток В, лістинг В.1). Компіляцію виконано компілятором MSVC C++17 із максимальним рівнем попереджень (/std:c++17 /W4), попереджень або помилок збірки не виявлено.
+Під час виконання скомпільованого тестового набору успішно пройдено всі 5 груп перевірок:
+1) testRmsAndActivePowerMath: підтверджено точність обчислення U_rms = 230 В, I_rms = 10 А, активної потужності P = 2300 Вт при cos(phi) = 1,0 та P = 1150 Вт при фазовому зсуві pi/3 (cos(phi) = 0,5), роботу фільтра ковзного середнього з розміром вікна 3 на зашумленому сигналі, калібрування 200 пар сирих 12-бітних відліків АЦП, а також спрацьовування прапорців стрибка, перевантаження та напруги;
 2) testRingBufferOfflineStorageAndWrapAround: підтверджено FIFO-порядок вилучення, коректне перезаписування найстарішого запису при переповненні (overflowCount = 1), а також безпечну пакетну синхронізацію через peekBatch і discardFront;
-3) testDeviceConfigCliAndValidation: перевірено команди set wifi, set url, set interval, set cal, offline on та reset, а також відхилення некоректних параметрів (інтервал 500 с поза діапазоном 1..60 с);
-4) testJsonPayloadCompatibilityWithFastApi: підтверджено точну відповідність сформованого JSON-пакета (recorded_at у форматі ISO-8601 UTC, voltage_rms, current_rms, active_power, power_factor, is_buffered) схемі TelemetryIngestRequest серверної частини FastAPI.
+3) testDeviceConfigCliAndValidation: перевірено увімкнену за замовчуванням перевірку TLS із довіреним CA, виставлення прапорця wifi_changed після set wifi та reset, заборону незахищеного http:// у set url, перемикання set mode hw|sim, застосування інтервалу, калібрування та відхилення некоректних параметрів;
+4) testTlsTransportValidationAndJsonPayload: перевірено заборону HTTP (код -3) і порожнього CA (код -4) у validateTransportConfig, а також точну відповідність сформованого JSON-пакета схемі TelemetryIngestRequest серверної частини FastAPI;
+5) testDeliveryErrorsRetryAndBufferedFlag: перевірено пряму доставку з is_buffered = false, перехід у RAM-буфер при помилці HTTP 500 із is_buffered = true, постановку нових вимірювань у чергу після відновлення зв'язку з is_buffered = true, збереження черги без дублювання при HTTP 503 та повну повторну доставку без втрат при HTTP 201.
 3 ВИСНОВКИ
 У ході виконання лабораторної роботи № 4 було розроблено будову, математичну бізнес-логіку та функції налаштування IoT-клієнта «Програмної системи для контролю енергоспоживання будинку» на платформі ESP32 (C++17 / Wokwi / PlatformIO).
-Спроєктовано UML-діаграму прецедентів (4 актори, 10 прецедентів) та UML-діаграму діяльності IoT-клієнта. Реалізовано локальну цифрову фільтрацію, обчислення діючих значень напруги й струму (RMS), активної потужності з урахуванням зсуву фаз cos(phi), кільцевий RAM-буфер ємністю 180 записів для захисту від втрати даних при обривах Wi-Fi, систему налаштування через Serial CLI із збереженням у NVS-пам'яті та HTTPS-клієнт, повністю сумісний із серверним маршрутом POST /api/v1/telemetry/ingest. Працездатність створеного програмного коду підтверджено чистою компіляцією C++17 (/W4) та проходженням усіх 4 модульних тестів.
+Спроєктовано UML-діаграму прецедентів (4 актори, 11 прецедентів) та UML-діаграму діяльності IoT-клієнта з явними вузлами злиття та розділеними сценаріями доставки. Реалізовано апаратне зчитування 200 пар АЦП за 40 мс (і окремий режим симуляції Wokwi), цифрову фільтрацію ковзним середнім (вікно 3), обчислення RMS і активної потужності з урахуванням cos(phi), кільцевий RAM-буфер ємністю 180 записів із коректним маркуванням буферизованих відліків, систему налаштування через Serial CLI з NVS та негайним перепідключенням Wi-Fi/NTP, а також HTTPS-клієнт із перевіркою довіреного CA і забороною HTTP. Працездатність створеного програмного коду підтверджено чистою компіляцією C++17 (/W4) та проходженням усіх 5 модульних тестів.
 ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ
 1. Методичні вказівки до виконання лабораторних робіт з навчальної дисципліни «Аналіз та рефакторинг коду програмного забезпечення» для студентів усіх форм навчання спеціальності 121 – «Інженерія програмного забезпечення» / Упоряд.: В. О. Лещинський, І. О. Лещинська, І. П. Сокорчук. – Харків : ХНУРЕ, 2024. – 22 с.
 2. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. – Київ : ДП «УкрНДНЦ», 2016. – 26 с.
@@ -208,187 +214,197 @@ reset | без параметрів | Скидання параметрів у N
  19 constexpr double kAdcMaxValue = 4095.0;
  20 constexpr double kAdcVrefVolts = 3.3;
  21 constexpr double kGridFrequencyHz = 50.0;
- 22 constexpr double kVoltageToleranceRatio = 0.10;
- 23 constexpr double kCurrentNoiseFloorAmps = 0.05;
- 24 constexpr double kPi = 3.14159265358979323846;
- 25 
- 26 /**
- 27  * @brief Результат одного циклу обчислень на мікроконтролері ESP32.
- 28  */
- 29 struct EnergyMeasurement {
- 30     int64_t epoch_utc = 0;
- 31     double voltage_rms = 0.0;
- 32     double current_rms = 0.0;
- 33     double active_power = 0.0;
- 34     double apparent_power = 0.0;
- 35     double power_factor = 1.0;
- 36     bool is_buffered = false;
- 37     bool is_spike = false;
- 38     bool is_overload = false;
- 39     bool is_voltage_alert = false;
- 40 };
- 41 
- 42 /**
- 43  * @brief Клас математичної обробки миттєвих відліків напруги та струму.
- 44  */
- 45 class EnergyMathProcessor {
- 46 public:
- 47     /**
- 48      * @brief Усуває постійну складову (DC-offset 1.65 В) із масиву відліків АЦП.
- 49      */
- 50     static std::vector<double> removeDcOffset(const std::vector<double>& samples) {
- 51         if (samples.empty()) {
- 52             return {};
- 53         }
- 54         double sum = 0.0;
- 55         for (double val : samples) {
- 56             sum += val;
- 57         }
- 58         const double mean = sum / static_cast<double>(samples.size());
- 59 
- 60         std::vector<double> centered;
- 61         centered.reserve(samples.size());
- 62         for (double val : samples) {
- 63             centered.push_back(val - mean);
- 64         }
- 65         return centered;
- 66     }
- 67 
- 68     /**
- 69      * @brief Цифровий фільтр ковзного середнього для придушення високочастотних завад АЦП.
- 70      */
- 71     static std::vector<double> applyMovingAverage(
- 72         const std::vector<double>& samples, std::size_t window_size
- 73     ) {
- 74         if (samples.empty() || window_size <= 1) {
- 75             return samples;
- 76         }
- 77         std::vector<double> filtered;
- 78         filtered.reserve(samples.size());
- 79         double running_sum = 0.0;
- 80 
- 81         for (std::size_t i = 0; i < samples.size(); ++i) {
- 82             running_sum += samples[i];
- 83             if (i >= window_size) {
- 84                 running_sum -= samples[i - window_size];
- 85             }
- 86             const std::size_t count = std::min(i + 1, window_size);
- 87             filtered.push_back(running_sum / static_cast<double>(count));
- 88         }
- 89         return filtered;
- 90     }
- 91 
- 92     /**
- 93      * @brief Генерує дискретизований 50 Гц синусоїдальний сигнал (для симуляції у Wokwi).
- 94      */
- 95     static void synthesizeAcWaveforms(
- 96         double target_voltage_rms,
- 97         double target_current_rms,
- 98         double phase_shift_rad,
- 99         std::size_t sample_count,
-100         std::vector<double>& voltage_out,
-101         std::vector<double>& current_out
-102     ) {
-103         voltage_out.clear();
-104         current_out.clear();
-105         voltage_out.reserve(sample_count);
-106         current_out.reserve(sample_count);
-107 
-108         const double v_peak = target_voltage_rms * std::sqrt(2.0);
-109         const double i_peak = target_current_rms * std::sqrt(2.0);
-110         constexpr double kDcBias = 1.65;  // Типове зміщення середини шкали АЦП ESP32
-111 
-112         for (std::size_t k = 0; k < sample_count; ++k) {
-113             // Рівно 2 повних періоди 50 Гц (40 мс) для точного інтегрування RMS
-114             const double angle =
-115                 (4.0 * kPi * static_cast<double>(k)) / static_cast<double>(sample_count);
-116             voltage_out.push_back(kDcBias + v_peak * std::sin(angle));
-117             current_out.push_back(kDcBias + i_peak * std::sin(angle - phase_shift_rad));
-118         }
-119     }
-120 
-121     /**
-122      * @brief Обчислює U_rms, I_rms, активну потужність P = (1/N) * sum(u_k * i_k),
-123      *        повну потужність S, cos(phi) та локальні ознаки аномалій.
-124      */
-125     static EnergyMeasurement computeFromWaveforms(
-126         const std::vector<double>& raw_voltage_samples,
-127         const std::vector<double>& raw_current_samples,
-128         double voltage_calibration,
-129         double current_calibration,
-130         double previous_active_power,
-131         double spike_threshold_watts,
-132         double max_current_limit,
-133         double nominal_voltage,
-134         int64_t epoch_utc,
-135         std::size_t filter_window = 1
-136     ) {
-137         EnergyMeasurement result{};
-138         result.epoch_utc = epoch_utc;
-139 
-140         const std::size_t n =
-141             std::min(raw_voltage_samples.size(), raw_current_samples.size());
-142         if (n == 0) {
-143             return result;
-144         }
-145 
-146         std::vector<double> u_centered = removeDcOffset(raw_voltage_samples);
-147         std::vector<double> i_centered = removeDcOffset(raw_current_samples);
-148         if (filter_window > 1) {
-149             u_centered = applyMovingAverage(u_centered, filter_window);
-150             i_centered = applyMovingAverage(i_centered, filter_window);
-151         }
-152 
-153         double sum_u_sq = 0.0;
-154         double sum_i_sq = 0.0;
-155         double sum_p = 0.0;
-156 
-157         for (std::size_t k = 0; k < n; ++k) {
-158             const double u_k = u_centered[k] * voltage_calibration;
-159             const double i_k = i_centered[k] * current_calibration;
-160             sum_u_sq += u_k * u_k;
-161             sum_i_sq += i_k * i_k;
-162             sum_p += u_k * i_k;
-163         }
-164 
-165         const double count = static_cast<double>(n);
-166         result.voltage_rms = std::sqrt(sum_u_sq / count);
-167         result.current_rms = std::sqrt(sum_i_sq / count);
-168 
-169         if (result.current_rms < kCurrentNoiseFloorAmps) {
-170             result.current_rms = 0.0;
-171             result.active_power = 0.0;
-172             result.apparent_power = 0.0;
-173             result.power_factor = 1.0;
-174         } else {
-175             result.active_power = std::max(0.0, sum_p / count);
-176             result.apparent_power = result.voltage_rms * result.current_rms;
-177             if (result.apparent_power > 1e-6) {
-178                 const double pf = result.active_power / result.apparent_power;
-179                 result.power_factor = std::clamp(pf, 0.0, 1.0);
-180             } else {
-181                 result.power_factor = 1.0;
-182             }
-183         }
-184 
-185         // Локальна діагностика аномалій для миттєвої світлодіодної індикації
-186         const double delta_p = result.active_power - previous_active_power;
-187         result.is_spike = (delta_p >= spike_threshold_watts);
-188         result.is_overload = (result.current_rms > max_current_limit);
-189 
-190         const double min_v = nominal_voltage * (1.0 - kVoltageToleranceRatio);
-191         const double max_v = nominal_voltage * (1.0 + kVoltageToleranceRatio);
-192         result.is_voltage_alert =
-193             (result.voltage_rms > 0.0) &&
-194             (result.voltage_rms < min_v || result.voltage_rms > max_v);
-195 
-196         return result;
-197     }
-198 };
+ 22 constexpr std::size_t kAdcSamplesPerWindow = 200;  // 200 пар за 40 мс = 2 повні періоди 50 Гц
+ 23 constexpr uint32_t kAdcSamplePeriodUs = 200;       // Крок дискретизації 200 мкс (5 кГц)
+ 24 constexpr double kVoltageToleranceRatio = 0.10;
+ 25 constexpr double kCurrentNoiseFloorAmps = 0.05;
+ 26 constexpr double kPi = 3.14159265358979323846;
+ 27 
+ 28 /**
+ 29  * @brief Результат одного циклу обчислень на мікроконтролері ESP32.
+ 30  */
+ 31 struct EnergyMeasurement {
+ 32     int64_t epoch_utc = 0;
+ 33     double voltage_rms = 0.0;
+ 34     double current_rms = 0.0;
+ 35     double active_power = 0.0;
+ 36     double apparent_power = 0.0;
+ 37     double power_factor = 1.0;
+ 38     bool is_buffered = false;
+ 39     bool is_spike = false;
+ 40     bool is_overload = false;
+ 41     bool is_voltage_alert = false;
+ 42 };
+ 43 
+ 44 /**
+ 45  * @brief Клас математичної обробки миттєвих відліків напруги та струму.
+ 46  */
+ 47 class EnergyMathProcessor {
+ 48 public:
+ 49     /**
+ 50      * @brief Переводить сирий 12-бітний код АЦП ESP32 (0..4095) у напругу (0..3.3 В).
+ 51      */
+ 52     static double convertAdcCountsToVolts(int raw_adc) {
+ 53         const double clamped = std::clamp(static_cast<double>(raw_adc), 0.0, kAdcMaxValue);
+ 54         return (clamped / kAdcMaxValue) * kAdcVrefVolts;
+ 55     }
+ 56 
+ 57     /**
+ 58      * @brief Усуває постійну складову (DC-offset 1.65 В) із масиву відліків АЦП.
+ 59      */
+ 60     static std::vector<double> removeDcOffset(const std::vector<double>& samples) {
+ 61         if (samples.empty()) {
+ 62             return {};
+ 63         }
+ 64         double sum = 0.0;
+ 65         for (double val : samples) {
+ 66             sum += val;
+ 67         }
+ 68         const double mean = sum / static_cast<double>(samples.size());
+ 69 
+ 70         std::vector<double> centered;
+ 71         centered.reserve(samples.size());
+ 72         for (double val : samples) {
+ 73             centered.push_back(val - mean);
+ 74         }
+ 75         return centered;
+ 76     }
+ 77 
+ 78     /**
+ 79      * @brief Цифровий фільтр ковзного середнього для придушення високочастотних завад АЦП.
+ 80      */
+ 81     static std::vector<double> applyMovingAverage(
+ 82         const std::vector<double>& samples, std::size_t window_size
+ 83     ) {
+ 84         if (samples.empty() || window_size <= 1) {
+ 85             return samples;
+ 86         }
+ 87         std::vector<double> filtered;
+ 88         filtered.reserve(samples.size());
+ 89         double running_sum = 0.0;
+ 90 
+ 91         for (std::size_t i = 0; i < samples.size(); ++i) {
+ 92             running_sum += samples[i];
+ 93             if (i >= window_size) {
+ 94                 running_sum -= samples[i - window_size];
+ 95             }
+ 96             const std::size_t count = std::min(i + 1, window_size);
+ 97             filtered.push_back(running_sum / static_cast<double>(count));
+ 98         }
+ 99         return filtered;
+100     }
+101 
+102     /**
+103      * @brief Генерує дискретизований 50 Гц синусоїдальний сигнал (для симуляції у Wokwi).
+104      */
+105     static void synthesizeAcWaveforms(
+106         double target_voltage_rms,
+107         double target_current_rms,
+108         double phase_shift_rad,
+109         std::size_t sample_count,
+110         std::vector<double>& voltage_out,
+111         std::vector<double>& current_out
+112     ) {
+113         voltage_out.clear();
+114         current_out.clear();
+115         voltage_out.reserve(sample_count);
+116         current_out.reserve(sample_count);
+117 
+118         const double v_peak = target_voltage_rms * std::sqrt(2.0);
+119         const double i_peak = target_current_rms * std::sqrt(2.0);
+120         constexpr double kDcBias = 1.65;  // Типове зміщення середини шкали АЦП ESP32
+121 
+122         for (std::size_t k = 0; k < sample_count; ++k) {
+123             // Рівно 2 повних періоди 50 Гц (40 мс) для точного інтегрування RMS
+124             const double angle =
+125                 (4.0 * kPi * static_cast<double>(k)) / static_cast<double>(sample_count);
+126             voltage_out.push_back(kDcBias + v_peak * std::sin(angle));
+127             current_out.push_back(kDcBias + i_peak * std::sin(angle - phase_shift_rad));
+128         }
+129     }
+130 
+131     /**
+132      * @brief Обчислює U_rms, I_rms, активну потужність P = (1/N) * sum(u_k * i_k),
+133      *        повну потужність S, cos(phi) та локальні ознаки аномалій.
+134      */
+135     static EnergyMeasurement computeFromWaveforms(
+136         const std::vector<double>& raw_voltage_samples,
+137         const std::vector<double>& raw_current_samples,
+138         double voltage_calibration,
+139         double current_calibration,
+140         double previous_active_power,
+141         double spike_threshold_watts,
+142         double max_current_limit,
+143         double nominal_voltage,
+144         int64_t epoch_utc,
+145         std::size_t filter_window = 1
+146     ) {
+147         EnergyMeasurement result{};
+148         result.epoch_utc = epoch_utc;
+149 
+150         const std::size_t n =
+151             std::min(raw_voltage_samples.size(), raw_current_samples.size());
+152         if (n == 0) {
+153             return result;
+154         }
+155 
+156         std::vector<double> u_centered = removeDcOffset(raw_voltage_samples);
+157         std::vector<double> i_centered = removeDcOffset(raw_current_samples);
+158         if (filter_window > 1) {
+159             u_centered = applyMovingAverage(u_centered, filter_window);
+160             i_centered = applyMovingAverage(i_centered, filter_window);
+161         }
+162 
+163         double sum_u_sq = 0.0;
+164         double sum_i_sq = 0.0;
+165         double sum_p = 0.0;
+166 
+167         for (std::size_t k = 0; k < n; ++k) {
+168             const double u_k = u_centered[k] * voltage_calibration;
+169             const double i_k = i_centered[k] * current_calibration;
+170             sum_u_sq += u_k * u_k;
+171             sum_i_sq += i_k * i_k;
+172             sum_p += u_k * i_k;
+173         }
+174 
+175         const double count = static_cast<double>(n);
+176         result.voltage_rms = std::sqrt(sum_u_sq / count);
+177         result.current_rms = std::sqrt(sum_i_sq / count);
+178 
+179         if (result.current_rms < kCurrentNoiseFloorAmps) {
+180             result.current_rms = 0.0;
+181             result.active_power = 0.0;
+182             result.apparent_power = 0.0;
+183             result.power_factor = 1.0;
+184         } else {
+185             result.active_power = std::max(0.0, sum_p / count);
+186             result.apparent_power = result.voltage_rms * result.current_rms;
+187             if (result.apparent_power > 1e-6) {
+188                 const double pf = result.active_power / result.apparent_power;
+189                 result.power_factor = std::clamp(pf, 0.0, 1.0);
+190             } else {
+191                 result.power_factor = 1.0;
+192             }
+193         }
+194 
+195         // Локальна діагностика аномалій для миттєвої світлодіодної індикації
+196         const double delta_p = result.active_power - previous_active_power;
+197         result.is_spike = (delta_p >= spike_threshold_watts);
+198         result.is_overload = (result.current_rms > max_current_limit);
 199 
-200 }  // namespace energymon
-201 
-202 #endif  // ENERGY_MONITOR_ENERGY_MATH_H
+200         const double min_v = nominal_voltage * (1.0 - kVoltageToleranceRatio);
+201         const double max_v = nominal_voltage * (1.0 + kVoltageToleranceRatio);
+202         result.is_voltage_alert =
+203             (result.voltage_rms > 0.0) &&
+204             (result.voltage_rms < min_v || result.voltage_rms > max_v);
+205 
+206         return result;
+207     }
+208 };
+209 
+210 }  // namespace energymon
+211 
+212 #endif  // ENERGY_MONITOR_ENERGY_MATH_H
 Лістинг А.2 – Кільцевий буфер у RAM для автономної буферизації (iot/include/ring_buffer.h)
   1 /**
   2  * @file ring_buffer.h
@@ -525,238 +541,295 @@ reset | без параметрів | Скидання параметрів у N
  24 constexpr double kMinCalibrationFactor = 0.01;
  25 constexpr double kMaxCalibrationFactor = 500.0;
  26 
- 27 /**
- 28  * @brief Конфігурація вимірювального вузла ESP32 (зберігається в NVS-пам'яті).
- 29  */
- 30 struct DeviceConfig {
- 31     std::string device_uid = "ESP32-MAIN-01";
- 32     std::string wifi_ssid = "Wokwi-GUEST";
- 33     std::string wifi_password = "";
- 34     std::string api_endpoint = "https://api.energymon.localhost/api/v1/telemetry/ingest";
- 35     std::string device_api_token = "em_iot_demo_token_replace_me";
- 36 
- 37     int sampling_interval_sec = 5;
- 38     double nominal_voltage = 230.0;
- 39     double max_current_limit = 25.0;
- 40     double spike_threshold_watts = 800.0;
- 41     double voltage_calibration = 1.0;
- 42     double current_calibration = 1.0;
- 43     bool simulate_offline = false;
- 44     bool allow_insecure_tls = true;  // Для локального self-signed сертифіката Traefik / Wokwi
- 45 };
- 46 
- 47 /**
- 48  * @brief Результат виконання команди Serial CLI.
- 49  */
- 50 struct CliCommandResult {
- 51     bool ok = true;
- 52     bool config_changed = false;
- 53     bool request_status = false;
- 54     bool request_buffer_info = false;
- 55     std::string message;
- 56 };
- 57 
- 58 /**
- 59  * @brief Менеджер конфігурації та парсер команд налаштування через Serial-консоль.
- 60  */
- 61 class DeviceConfigManager {
- 62 public:
- 63     static std::string maskToken(const std::string& token) {
- 64         if (token.size() <= 10) {
- 65             return "***";
- 66         }
- 67         return token.substr(0, 7) + "..." + token.substr(token.size() - 4);
- 68     }
- 69 
- 70     static std::string formatConfigSummary(const DeviceConfig& cfg) {
- 71         std::ostringstream oss;
- 72         oss << std::fixed << std::setprecision(2);
- 73         oss << "=== Конфігурація IoT-клієнта EnergyMonitor ===\n"
- 74             << "  device_uid:            " << cfg.device_uid << "\n"
- 75             << "  wifi_ssid:             " << cfg.wifi_ssid << "\n"
- 76             << "  api_endpoint:          " << cfg.api_endpoint << "\n"
- 77             << "  device_api_token:      " << maskToken(cfg.device_api_token) << "\n"
- 78             << "  sampling_interval_sec: " << cfg.sampling_interval_sec << " s\n"
- 79             << "  nominal_voltage:       " << cfg.nominal_voltage << " V\n"
- 80             << "  max_current_limit:     " << cfg.max_current_limit << " A\n"
- 81             << "  spike_threshold_watts: " << cfg.spike_threshold_watts << " W\n"
- 82             << "  voltage_calibration:   " << cfg.voltage_calibration << "\n"
- 83             << "  current_calibration:   " << cfg.current_calibration << "\n"
- 84             << "  simulate_offline:      " << (cfg.simulate_offline ? "ON" : "OFF") << "\n";
- 85         return oss.str();
- 86     }
- 87 
- 88     static std::string helpText() {
- 89         return "Доступні команди налаштування IoT-клієнта:\n"
- 90                "  help                           - показати довідку\n"
- 91                "  config                         - вивести поточні налаштування\n"
- 92                "  status                         - вивести поточний стан датчика і Wi-Fi\n"
- 93                "  buffer                         - стан кільцевого RAM-буфера\n"
- 94                "  set wifi <ssid> [password]     - задати параметри Wi-Fi\n"
- 95                "  set url <https://...>          - задати URL серверного API\n"
- 96                "  set token <em_iot_...>         - задати X-Device-Token\n"
- 97                "  set interval <1..60>           - задати інтервал опитування (сек)\n"
- 98                "  set cal <v_cal> <i_cal>        - калібрувальні коефіцієнти U та I\n"
- 99                "  set limits <i_max> <spike_w>   - ліміт струму (А) та поріг стрибка (Вт)\n"
-100                "  offline <on|off>               - імітація обриву зв'язку для тесту буфера\n"
-101                "  reset                          - скинути налаштування за замовчуванням\n";
-102     }
-103 
-104     /**
-105      * @brief Обробляє текстову команду налаштування з Serial CLI.
-106      */
-107     static CliCommandResult applyCommand(DeviceConfig& cfg, const std::string& raw_line) {
-108         std::istringstream iss(raw_line);
-109         std::vector<std::string> tokens;
-110         std::string tok;
-111         while (iss >> tok) {
-112             tokens.push_back(tok);
-113         }
-114 
-115         if (tokens.empty()) {
-116             return {true, false, false, false, ""};
-117         }
-118 
-119         const std::string& cmd = tokens[0];
-120         if (cmd == "help") {
-121             return {true, false, false, false, helpText()};
-122         }
-123         if (cmd == "config") {
-124             return {true, false, false, false, formatConfigSummary(cfg)};
-125         }
-126         if (cmd == "status") {
-127             return {true, false, true, false, ""};
-128         }
-129         if (cmd == "buffer") {
-130             return {true, false, false, true, ""};
-131         }
-132         if (cmd == "reset") {
-133             cfg = DeviceConfig{};
-134             return {true, true, false, false, "Налаштування скинуто до значень за замовчуванням."};
-135         }
-136         if (cmd == "offline" && tokens.size() >= 2) {
-137             if (tokens[1] == "on") {
-138                 cfg.simulate_offline = true;
-139                 return {true, true, false, false, "Режим імітації офлайн увімкнено (дані пишуться в RAM-буфер)."};
-140             }
-141             if (tokens[1] == "off") {
-142                 cfg.simulate_offline = false;
-143                 return {true, true, false, false, "Режим імітації офлайн вимкнено (відновлення синхронізації)."};
-144             }
-145             return {false, false, false, false, "Помилка: використовуйте 'offline on' або 'offline off'."};
-146         }
+ 27 // Довірений кореневий CA (ISRG Root X1) для перевірки TLS-сертифіката сервера за замовчуванням
+ 28 constexpr const char* kDefaultTrustedRootCaPem =
+ 29     "-----BEGIN CERTIFICATE-----\n"
+ 30     "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"
+ 31     "TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\n"
+ 32     "cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\n"
+ 33     "WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\n"
+ 34     "ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\n"
+ 35     "MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\n"
+ 36     "h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n"
+ 37     "0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\n"
+ 38     "A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\n"
+ 39     "T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\n"
+ 40     "B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\n"
+ 41     "B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\n"
+ 42     "KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\n"
+ 43     "OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\n"
+ 44     "jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\n"
+ 45     "qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\n"
+ 46     "rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\n"
+ 47     "HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\n"
+ 48     "hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\n"
+ 49     "ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n"
+ 50     "3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\n"
+ 51     "NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\n"
+ 52     "ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n"
+ 53     "TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\n"
+ 54     "jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\n"
+ 55     "oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n"
+ 56     "4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\n"
+ 57     "mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n"
+ 58     "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
+ 59     "-----END CERTIFICATE-----\n";
+ 60 
+ 61 /**
+ 62  * @brief Конфігурація вимірювального вузла ESP32 (зберігається в NVS-пам'яті).
+ 63  */
+ 64 struct DeviceConfig {
+ 65     std::string device_uid = "ESP32-MAIN-01";
+ 66     std::string wifi_ssid = "Wokwi-GUEST";
+ 67     std::string wifi_password = "";
+ 68     std::string api_endpoint = "https://api.energymon.localhost/api/v1/telemetry/ingest";
+ 69     std::string device_api_token = "em_iot_demo_token_replace_me";
+ 70     std::string trusted_ca_pem = kDefaultTrustedRootCaPem;
+ 71 
+ 72     int sampling_interval_sec = 5;
+ 73     double nominal_voltage = 230.0;
+ 74     double max_current_limit = 25.0;
+ 75     double spike_threshold_watts = 800.0;
+ 76     double voltage_calibration = 1.0;
+ 77     double current_calibration = 1.0;
+ 78     bool simulate_offline = false;
+ 79     bool allow_insecure_tls = false;  // Перевірка TLS-сертифіката увімкнена за замовчуванням
+ 80 #ifdef ENERGYMON_WOKWI_SIM
+ 81     bool simulation_mode = true;      // Режим програмного генератора Wokwi
+ 82 #else
+ 83     bool simulation_mode = false;     // Режим реальних давачів АЦП (200 пар за 40 мс)
+ 84 #endif
+ 85 };
+ 86 
+ 87 /**
+ 88  * @brief Результат виконання команди Serial CLI.
+ 89  */
+ 90 struct CliCommandResult {
+ 91     bool ok = true;
+ 92     bool config_changed = false;
+ 93     bool wifi_changed = false;
+ 94     bool request_status = false;
+ 95     bool request_buffer_info = false;
+ 96     std::string message;
+ 97 };
+ 98 
+ 99 /**
+100  * @brief Менеджер конфігурації та парсер команд налаштування через Serial-консоль.
+101  */
+102 class DeviceConfigManager {
+103 public:
+104     static std::string maskToken(const std::string& token) {
+105         if (token.size() <= 10) {
+106             return "***";
+107         }
+108         return token.substr(0, 7) + "..." + token.substr(token.size() - 4);
+109     }
+110 
+111     static std::string formatConfigSummary(const DeviceConfig& cfg) {
+112         std::ostringstream oss;
+113         oss << std::fixed << std::setprecision(2);
+114         oss << "=== Конфігурація IoT-клієнта EnergyMonitor ===\n"
+115             << "  device_uid:            " << cfg.device_uid << "\n"
+116             << "  wifi_ssid:             " << cfg.wifi_ssid << "\n"
+117             << "  api_endpoint:          " << cfg.api_endpoint << "\n"
+118             << "  device_api_token:      " << maskToken(cfg.device_api_token) << "\n"
+119             << "  sampling_interval_sec: " << cfg.sampling_interval_sec << " s\n"
+120             << "  nominal_voltage:       " << cfg.nominal_voltage << " V\n"
+121             << "  max_current_limit:     " << cfg.max_current_limit << " A\n"
+122             << "  spike_threshold_watts: " << cfg.spike_threshold_watts << " W\n"
+123             << "  voltage_calibration:   " << cfg.voltage_calibration << "\n"
+124             << "  current_calibration:   " << cfg.current_calibration << "\n"
+125             << "  simulate_offline:      " << (cfg.simulate_offline ? "ON" : "OFF") << "\n"
+126             << "  tls_verify:            " << (cfg.allow_insecure_tls ? "INSECURE" : "CA_VERIFIED") << "\n"
+127             << "  acquisition_mode:      " << (cfg.simulation_mode ? "WOKWI_SIM" : "HARDWARE_ADC") << "\n";
+128         return oss.str();
+129     }
+130 
+131     static std::string helpText() {
+132         return "Доступні команди налаштування IoT-клієнта:\n"
+133                "  help                           - показати довідку\n"
+134                "  config                         - вивести поточні налаштування\n"
+135                "  status                         - вивести поточний стан датчика і Wi-Fi\n"
+136                "  buffer                         - стан кільцевого RAM-буфера\n"
+137                "  set wifi <ssid> [password]     - задати параметри Wi-Fi\n"
+138                "  set url <https://...>          - задати HTTPS URL серверного API\n"
+139                "  set token <em_iot_...>         - задати X-Device-Token\n"
+140                "  set interval <1..60>           - задати інтервал опитування (сек)\n"
+141                "  set cal <v_cal> <i_cal>        - калібрувальні коефіцієнти U та I\n"
+142                "  set limits <i_max> <spike_w>   - ліміт струму (А) та поріг стрибка (Вт)\n"
+143                "  set mode <hw|sim>              - режим АЦП давачів (hw) або симуляції Wokwi (sim)\n"
+144                "  offline <on|off>               - імітація обриву зв'язку для тесту буфера\n"
+145                "  reset                          - скинути налаштування та перепідключити Wi-Fi\n";
+146     }
 147 
-148         if (cmd == "set" && tokens.size() >= 3) {
-149             const std::string& key = tokens[1];
-150             if (key == "wifi") {
-151                 cfg.wifi_ssid = tokens[2];
-152                 cfg.wifi_password = (tokens.size() >= 4) ? tokens[3] : "";
-153                 return {true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
-154             }
-155             if (key == "url") {
-156                 if (tokens[2].rfind("http://", 0) != 0 && tokens[2].rfind("https://", 0) != 0) {
-157                     return {false, false, false, false, "Помилка: URL повинен починатися з https:// або http://"};
-158                 }
-159                 cfg.api_endpoint = tokens[2];
-160                 return {true, true, false, false, "Оновлено URL API: " + cfg.api_endpoint};
-161             }
-162             if (key == "token") {
-163                 if (tokens[2].size() < 8) {
-164                     return {false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
-165                 }
-166                 cfg.device_api_token = tokens[2];
-167                 return {true, true, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
-168             }
-169             if (key == "interval") {
-170                 try {
-171                     const int sec = std::stoi(tokens[2]);
-172                     if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
-173                         return {false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
-174                     }
-175                     cfg.sampling_interval_sec = sec;
-176                     return {true, true, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
-177                 } catch (...) {
-178                     return {false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
-179                 }
-180             }
-181             if (key == "cal" && tokens.size() >= 4) {
-182                 try {
-183                     const double v_cal = std::stod(tokens[2]);
-184                     const double i_cal = std::stod(tokens[3]);
-185                     if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
-186                         i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
-187                         return {false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
-188                     }
-189                     cfg.voltage_calibration = v_cal;
-190                     cfg.current_calibration = i_cal;
-191                     return {true, true, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
-192                 } catch (...) {
-193                     return {false, false, false, false, "Помилка: некоректні числа для калібрування."};
-194                 }
-195             }
-196             if (key == "limits" && tokens.size() >= 4) {
-197                 try {
-198                     const double i_max = std::stod(tokens[2]);
-199                     const double spike_w = std::stod(tokens[3]);
-200                     if (i_max <= 0.0 || spike_w <= 0.0) {
-201                         return {false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
-202                     }
-203                     cfg.max_current_limit = i_max;
-204                     cfg.spike_threshold_watts = spike_w;
-205                     return {true, true, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
-206                 } catch (...) {
-207                     return {false, false, false, false, "Помилка: некоректні числа для лімітів."};
-208                 }
-209             }
-210         }
-211 
-212         return {false, false, false, false, "Невідома команда. Введіть 'help' для перегляду списку команд."};
-213     }
-214 
-215 #ifdef ARDUINO
-216     static void loadFromNvs(DeviceConfig& cfg) {
-217         Preferences prefs;
-218         if (!prefs.begin("energymon", true)) {
-219             return;
-220         }
-221         cfg.device_uid = prefs.getString("uid", cfg.device_uid.c_str()).c_str();
-222         cfg.wifi_ssid = prefs.getString("ssid", cfg.wifi_ssid.c_str()).c_str();
-223         cfg.wifi_password = prefs.getString("pass", cfg.wifi_password.c_str()).c_str();
-224         cfg.api_endpoint = prefs.getString("url", cfg.api_endpoint.c_str()).c_str();
-225         cfg.device_api_token = prefs.getString("token", cfg.device_api_token.c_str()).c_str();
-226         cfg.sampling_interval_sec = prefs.getInt("interval", cfg.sampling_interval_sec);
-227         cfg.nominal_voltage = prefs.getDouble("nom_v", cfg.nominal_voltage);
-228         cfg.max_current_limit = prefs.getDouble("max_i", cfg.max_current_limit);
-229         cfg.spike_threshold_watts = prefs.getDouble("spike_w", cfg.spike_threshold_watts);
-230         cfg.voltage_calibration = prefs.getDouble("v_cal", cfg.voltage_calibration);
-231         cfg.current_calibration = prefs.getDouble("i_cal", cfg.current_calibration);
-232         prefs.end();
-233     }
-234 
-235     static void saveToNvs(const DeviceConfig& cfg) {
-236         Preferences prefs;
-237         if (!prefs.begin("energymon", false)) {
-238             return;
-239         }
-240         prefs.putString("uid", cfg.device_uid.c_str());
-241         prefs.putString("ssid", cfg.wifi_ssid.c_str());
-242         prefs.putString("pass", cfg.wifi_password.c_str());
-243         prefs.putString("url", cfg.api_endpoint.c_str());
-244         prefs.putString("token", cfg.device_api_token.c_str());
-245         prefs.putInt("interval", cfg.sampling_interval_sec);
-246         prefs.putDouble("nom_v", cfg.nominal_voltage);
-247         prefs.putDouble("max_i", cfg.max_current_limit);
-248         prefs.putDouble("spike_w", cfg.spike_threshold_watts);
-249         prefs.putDouble("v_cal", cfg.voltage_calibration);
-250         prefs.putDouble("i_cal", cfg.current_calibration);
-251         prefs.end();
-252     }
-253 #endif
-254 };
-255 
-256 }  // namespace energymon
-257 
-258 #endif  // ENERGY_MONITOR_DEVICE_CONFIG_H
+148     /**
+149      * @brief Обробляє текстову команду налаштування з Serial CLI.
+150      */
+151     static CliCommandResult applyCommand(DeviceConfig& cfg, const std::string& raw_line) {
+152         std::istringstream iss(raw_line);
+153         std::vector<std::string> tokens;
+154         std::string tok;
+155         while (iss >> tok) {
+156             tokens.push_back(tok);
+157         }
+158 
+159         if (tokens.empty()) {
+160             return {true, false, false, false, false, ""};
+161         }
+162 
+163         const std::string& cmd = tokens[0];
+164         if (cmd == "help") {
+165             return {true, false, false, false, false, helpText()};
+166         }
+167         if (cmd == "config") {
+168             return {true, false, false, false, false, formatConfigSummary(cfg)};
+169         }
+170         if (cmd == "status") {
+171             return {true, false, false, true, false, ""};
+172         }
+173         if (cmd == "buffer") {
+174             return {true, false, false, false, true, ""};
+175         }
+176         if (cmd == "reset") {
+177             cfg = DeviceConfig{};
+178             return {true, true, true, false, false, "Налаштування скинуто до значень за замовчуванням."};
+179         }
+180         if (cmd == "offline" && tokens.size() >= 2) {
+181             if (tokens[1] == "on") {
+182                 cfg.simulate_offline = true;
+183                 return {true, true, false, false, false, "Режим імітації офлайн увімкнено (дані пишуться в RAM-буфер)."};
+184             }
+185             if (tokens[1] == "off") {
+186                 cfg.simulate_offline = false;
+187                 return {true, true, false, false, false, "Режим імітації офлайн вимкнено (відновлення синхронізації)."};
+188             }
+189             return {false, false, false, false, false, "Помилка: використовуйте 'offline on' або 'offline off'."};
+190         }
+191 
+192         if (cmd == "set" && tokens.size() >= 3) {
+193             const std::string& key = tokens[1];
+194             if (key == "wifi") {
+195                 cfg.wifi_ssid = tokens[2];
+196                 cfg.wifi_password = (tokens.size() >= 4) ? tokens[3] : "";
+197                 return {true, true, true, false, false, "Оновлено Wi-Fi SSID: " + cfg.wifi_ssid};
+198             }
+199             if (key == "url") {
+200                 if (tokens[2].rfind("https://", 0) != 0) {
+201                     return {false, false, false, false, false, "Помилка: дозволено лише захищений HTTPS URL (https://...)."};
+202                 }
+203                 cfg.api_endpoint = tokens[2];
+204                 return {true, true, false, false, false, "Оновлено URL API: " + cfg.api_endpoint};
+205             }
+206             if (key == "token") {
+207                 if (tokens[2].size() < 8) {
+208                     return {false, false, false, false, false, "Помилка: занадто короткий X-Device-Token."};
+209                 }
+210                 cfg.device_api_token = tokens[2];
+211                 return {true, true, false, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
+212             }
+213             if (key == "interval") {
+214                 try {
+215                     const int sec = std::stoi(tokens[2]);
+216                     if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
+217                         return {false, false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
+218                     }
+219                     cfg.sampling_interval_sec = sec;
+220                     return {true, true, false, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
+221                 } catch (...) {
+222                     return {false, false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
+223                 }
+224             }
+225             if (key == "cal" && tokens.size() >= 4) {
+226                 try {
+227                     const double v_cal = std::stod(tokens[2]);
+228                     const double i_cal = std::stod(tokens[3]);
+229                     if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
+230                         i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
+231                         return {false, false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
+232                     }
+233                     cfg.voltage_calibration = v_cal;
+234                     cfg.current_calibration = i_cal;
+235                     return {true, true, false, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
+236                 } catch (...) {
+237                     return {false, false, false, false, false, "Помилка: некоректні числа для калібрування."};
+238                 }
+239             }
+240             if (key == "limits" && tokens.size() >= 4) {
+241                 try {
+242                     const double i_max = std::stod(tokens[2]);
+243                     const double spike_w = std::stod(tokens[3]);
+244                     if (i_max <= 0.0 || spike_w <= 0.0) {
+245                         return {false, false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
+246                     }
+247                     cfg.max_current_limit = i_max;
+248                     cfg.spike_threshold_watts = spike_w;
+249                     return {true, true, false, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
+250                 } catch (...) {
+251                     return {false, false, false, false, false, "Помилка: некоректні числа для лімітів."};
+252                 }
+253             }
+254             if (key == "mode") {
+255                 if (tokens[2] == "hw") {
+256                     cfg.simulation_mode = false;
+257                     return {true, true, false, false, false, "Активовано режим реальних давачів АЦП (200 пар за 40 мс)."};
+258                 }
+259                 if (tokens[2] == "sim") {
+260                     cfg.simulation_mode = true;
+261                     return {true, true, false, false, false, "Активовано режим програмної симуляції Wokwi."};
+262                 }
+263                 return {false, false, false, false, false, "Помилка: використовуйте 'set mode hw' або 'set mode sim'."};
+264             }
+265         }
+266 
+267         return {false, false, false, false, false, "Невідома команда. Введіть 'help' для перегляду списку команд."};
+268     }
+269 
+270 #ifdef ARDUINO
+271     static void loadFromNvs(DeviceConfig& cfg) {
+272         Preferences prefs;
+273         if (!prefs.begin("energymon", true)) {
+274             return;
+275         }
+276         cfg.device_uid = prefs.getString("uid", cfg.device_uid.c_str()).c_str();
+277         cfg.wifi_ssid = prefs.getString("ssid", cfg.wifi_ssid.c_str()).c_str();
+278         cfg.wifi_password = prefs.getString("pass", cfg.wifi_password.c_str()).c_str();
+279         cfg.api_endpoint = prefs.getString("url", cfg.api_endpoint.c_str()).c_str();
+280         cfg.device_api_token = prefs.getString("token", cfg.device_api_token.c_str()).c_str();
+281         cfg.sampling_interval_sec = prefs.getInt("interval", cfg.sampling_interval_sec);
+282         cfg.nominal_voltage = prefs.getDouble("nom_v", cfg.nominal_voltage);
+283         cfg.max_current_limit = prefs.getDouble("max_i", cfg.max_current_limit);
+284         cfg.spike_threshold_watts = prefs.getDouble("spike_w", cfg.spike_threshold_watts);
+285         cfg.voltage_calibration = prefs.getDouble("v_cal", cfg.voltage_calibration);
+286         cfg.current_calibration = prefs.getDouble("i_cal", cfg.current_calibration);
+287         cfg.simulation_mode = prefs.getBool("sim_mode", cfg.simulation_mode);
+288         prefs.end();
+289     }
+290 
+291     static void saveToNvs(const DeviceConfig& cfg) {
+292         Preferences prefs;
+293         if (!prefs.begin("energymon", false)) {
+294             return;
+295         }
+296         prefs.putString("uid", cfg.device_uid.c_str());
+297         prefs.putString("ssid", cfg.wifi_ssid.c_str());
+298         prefs.putString("pass", cfg.wifi_password.c_str());
+299         prefs.putString("url", cfg.api_endpoint.c_str());
+300         prefs.putString("token", cfg.device_api_token.c_str());
+301         prefs.putInt("interval", cfg.sampling_interval_sec);
+302         prefs.putDouble("nom_v", cfg.nominal_voltage);
+303         prefs.putDouble("max_i", cfg.max_current_limit);
+304         prefs.putDouble("spike_w", cfg.spike_threshold_watts);
+305         prefs.putDouble("v_cal", cfg.voltage_calibration);
+306         prefs.putDouble("i_cal", cfg.current_calibration);
+307         prefs.putBool("sim_mode", cfg.simulation_mode);
+308         prefs.end();
+309     }
+310 #endif
+311 };
+312 
+313 }  // namespace energymon
+314 
+315 #endif  // ENERGY_MONITOR_DEVICE_CONFIG_H
 Лістинг Б.2 – Формування JSON-пакетів та HTTPS-транспорт до Web API (iot/include/api_client.h)
   1 /**
   2  * @file api_client.h
@@ -776,135 +849,221 @@ reset | без параметрів | Скидання параметрів у N
  16 
  17 #include "device_config.h"
  18 #include "energy_math.h"
- 19 
- 20 #ifdef ARDUINO
- 21 #include <HTTPClient.h>
- 22 #include <WiFi.h>
- 23 #include <WiFiClientSecure.h>
- 24 #endif
- 25 
- 26 namespace energymon {
- 27 
- 28 /**
- 29  * @brief Клієнт взаємодії IoT-вузла ESP32 із серверним Web API EnergyMonitor.
- 30  */
- 31 class TelemetryApiClient {
- 32 public:
- 33     /**
- 34      * @brief Форматує Unix timestamp (UTC) у стандарт ISO-8601 (YYYY-MM-DDTHH:MM:SSZ).
- 35      */
- 36     static std::string formatIso8601Utc(int64_t epoch_utc) {
- 37         std::time_t raw_time = static_cast<std::time_t>(epoch_utc);
- 38         std::tm utc_tm{};
- 39 #if defined(_WIN32)
- 40         gmtime_s(&utc_tm, &raw_time);
- 41 #else
- 42         gmtime_r(&raw_time, &utc_tm);
- 43 #endif
- 44         char buf[32]{};
- 45         std::snprintf(
- 46             buf,
- 47             sizeof(buf),
- 48             "%04d-%02d-%02dT%02d:%02d:%02dZ",
- 49             utc_tm.tm_year + 1900,
- 50             utc_tm.tm_mon + 1,
- 51             utc_tm.tm_mday,
- 52             utc_tm.tm_hour,
- 53             utc_tm.tm_min,
- 54             utc_tm.tm_sec
- 55         );
- 56         return std::string(buf);
- 57     }
- 58 
- 59     /**
- 60      * @brief Серіалізує пакет вимірювань у JSON, сумісний із TelemetryIngestRequest бекенду.
- 61      */
- 62     static std::string buildIngestPayloadJson(
- 63         const std::vector<EnergyMeasurement>& samples
- 64     ) {
- 65         std::ostringstream oss;
- 66         oss << "{\"samples\":[";
- 67         for (std::size_t i = 0; i < samples.size(); ++i) {
- 68             const auto& s = samples[i];
- 69             if (i > 0) {
- 70                 oss << ",";
- 71             }
- 72             oss << "{"
- 73                 << "\"recorded_at\":\"" << formatIso8601Utc(s.epoch_utc) << "\","
- 74                 << "\"voltage_rms\":" << std::fixed << std::setprecision(2) << s.voltage_rms << ","
- 75                 << "\"current_rms\":" << std::fixed << std::setprecision(3) << s.current_rms << ","
- 76                 << "\"active_power\":" << std::fixed << std::setprecision(2) << s.active_power << ","
- 77                 << "\"power_factor\":" << std::fixed << std::setprecision(3) << s.power_factor << ","
- 78                 << "\"is_buffered\":" << (s.is_buffered ? "true" : "false")
- 79                 << "}";
- 80         }
- 81         oss << "]}";
- 82         return oss.str();
- 83     }
- 84 
- 85 #ifdef ARDUINO
- 86     /**
- 87      * @brief Надсилає пакет вимірювань на сервер за протоколом HTTPS/HTTP із заголовком X-Device-Token.
- 88      * @return HTTP-код відповіді (201 при успішному прийомі) або від'ємне значення при помилці мережі.
- 89      */
- 90     static int sendBatch(
- 91         const DeviceConfig& cfg,
- 92         const std::vector<EnergyMeasurement>& batch,
- 93         std::string& response_body_out
- 94     ) {
- 95         if (cfg.simulate_offline || WiFi.status() != WL_CONNECTED || batch.empty()) {
- 96             return -1;
- 97         }
- 98 
- 99         const std::string payload = buildIngestPayloadJson(batch);
-100         HTTPClient http;
-101         http.setTimeout(5000);
-102 
-103         bool began = false;
-104         if (cfg.api_endpoint.rfind("https://", 0) == 0) {
-105             WiFiClientSecure client;
-106             if (cfg.allow_insecure_tls) {
-107                 client.setInsecure();
-108             }
-109             began = http.begin(client, cfg.api_endpoint.c_str());
-110             if (!began) {
-111                 return -2;
-112             }
-113             http.addHeader("Content-Type", "application/json");
-114             http.addHeader("X-Device-Token", cfg.device_api_token.c_str());
-115             const int code = http.POST(
-116                 reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())),
-117                 payload.size()
-118             );
-119             if (code > 0) {
-120                 response_body_out = http.getString().c_str();
-121             }
-122             http.end();
-123             return code;
+ 19 #include "ring_buffer.h"
+ 20 
+ 21 #ifdef ARDUINO
+ 22 #include <HTTPClient.h>
+ 23 #include <WiFi.h>
+ 24 #include <WiFiClientSecure.h>
+ 25 #endif
+ 26 
+ 27 namespace energymon {
+ 28 
+ 29 /**
+ 30  * @brief Клієнт взаємодії IoT-вузла ESP32 із серверним Web API EnergyMonitor.
+ 31  */
+ 32 class TelemetryApiClient {
+ 33 public:
+ 34     /**
+ 35      * @brief Перевіряє, що URL використовує виключно захищений протокол HTTPS.
+ 36      */
+ 37     static bool isHttpsEndpoint(const std::string& url) {
+ 38         return url.rfind("https://", 0) == 0;
+ 39     }
+ 40 
+ 41     /**
+ 42      * @brief Перевіряє коректність TLS-конфігурації перед передачею токена X-Device-Token.
+ 43      * @return 0 якщо конфігурація валідна, -3 якщо протокол не HTTPS, -4 якщо відсутній довірений CA.
+ 44      */
+ 45     static int validateTransportConfig(const DeviceConfig& cfg) {
+ 46         if (!isHttpsEndpoint(cfg.api_endpoint)) {
+ 47             return -3;
+ 48         }
+ 49         if (!cfg.allow_insecure_tls && cfg.trusted_ca_pem.empty()) {
+ 50             return -4;
+ 51         }
+ 52         return 0;
+ 53     }
+ 54 
+ 55     /**
+ 56      * @brief Форматує Unix timestamp (UTC) у стандарт ISO-8601 (YYYY-MM-DDTHH:MM:SSZ).
+ 57      */
+ 58     static std::string formatIso8601Utc(int64_t epoch_utc) {
+ 59         std::time_t raw_time = static_cast<std::time_t>(epoch_utc);
+ 60         std::tm utc_tm{};
+ 61 #if defined(_WIN32)
+ 62         gmtime_s(&utc_tm, &raw_time);
+ 63 #else
+ 64         gmtime_r(&raw_time, &utc_tm);
+ 65 #endif
+ 66         char buf[32]{};
+ 67         std::snprintf(
+ 68             buf,
+ 69             sizeof(buf),
+ 70             "%04d-%02d-%02dT%02d:%02d:%02dZ",
+ 71             utc_tm.tm_year + 1900,
+ 72             utc_tm.tm_mon + 1,
+ 73             utc_tm.tm_mday,
+ 74             utc_tm.tm_hour,
+ 75             utc_tm.tm_min,
+ 76             utc_tm.tm_sec
+ 77         );
+ 78         return std::string(buf);
+ 79     }
+ 80 
+ 81     /**
+ 82      * @brief Серіалізує пакет вимірювань у JSON, сумісний із TelemetryIngestRequest бекенду.
+ 83      */
+ 84     static std::string buildIngestPayloadJson(
+ 85         const std::vector<EnergyMeasurement>& samples
+ 86     ) {
+ 87         std::ostringstream oss;
+ 88         oss << "{\"samples\":[";
+ 89         for (std::size_t i = 0; i < samples.size(); ++i) {
+ 90             const auto& s = samples[i];
+ 91             if (i > 0) {
+ 92                 oss << ",";
+ 93             }
+ 94             oss << "{"
+ 95                 << "\"recorded_at\":\"" << formatIso8601Utc(s.epoch_utc) << "\","
+ 96                 << "\"voltage_rms\":" << std::fixed << std::setprecision(2) << s.voltage_rms << ","
+ 97                 << "\"current_rms\":" << std::fixed << std::setprecision(3) << s.current_rms << ","
+ 98                 << "\"active_power\":" << std::fixed << std::setprecision(2) << s.active_power << ","
+ 99                 << "\"power_factor\":" << std::fixed << std::setprecision(3) << s.power_factor << ","
+100                 << "\"is_buffered\":" << (s.is_buffered ? "true" : "false")
+101                 << "}";
+102         }
+103         oss << "]}";
+104         return oss.str();
+105     }
+106 
+107 #ifdef ARDUINO
+108     /**
+109      * @brief Надсилає пакет вимірювань на сервер виключно за протоколом HTTPS із перевіркою CA.
+110      * @return HTTP-код відповіді (200/201 при успішному прийомі) або від'ємне значення при помилці.
+111      */
+112     static int sendBatch(
+113         const DeviceConfig& cfg,
+114         const std::vector<EnergyMeasurement>& batch,
+115         std::string& response_body_out
+116     ) {
+117         if (cfg.simulate_offline || WiFi.status() != WL_CONNECTED || batch.empty()) {
+118             return -1;
+119         }
+120 
+121         const int tls_status = validateTransportConfig(cfg);
+122         if (tls_status != 0) {
+123             return tls_status;
 124         }
 125 
-126         began = http.begin(cfg.api_endpoint.c_str());
-127         if (!began) {
-128             return -2;
-129         }
-130         http.addHeader("Content-Type", "application/json");
-131         http.addHeader("X-Device-Token", cfg.device_api_token.c_str());
-132         const int code = http.POST(
-133             reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())),
-134             payload.size()
-135         );
-136         if (code > 0) {
-137             response_body_out = http.getString().c_str();
-138         }
-139         http.end();
-140         return code;
-141     }
-142 #endif
-143 };
-144 
-145 }  // namespace energymon
-146 
-147 #endif  // ENERGY_MONITOR_API_CLIENT_H
+126         const std::string payload = buildIngestPayloadJson(batch);
+127         HTTPClient http;
+128         http.setTimeout(5000);
+129 
+130         WiFiClientSecure client;
+131         if (cfg.allow_insecure_tls) {
+132             client.setInsecure();
+133         } else {
+134             client.setCACert(cfg.trusted_ca_pem.c_str());
+135         }
+136 
+137         if (!http.begin(client, cfg.api_endpoint.c_str())) {
+138             return -2;
+139         }
+140         http.addHeader("Content-Type", "application/json");
+141         http.addHeader("X-Device-Token", cfg.device_api_token.c_str());
+142         const int code = http.POST(
+143             reinterpret_cast<uint8_t*>(const_cast<char*>(payload.data())),
+144             payload.size()
+145         );
+146         if (code > 0) {
+147             response_body_out = http.getString().c_str();
+148         }
+149         http.end();
+150         return code;
+151     }
+152 #endif
+153 };
+154 
+155 /**
+156  * @brief Підсумок одного циклу доставки телеметрії (пряма передача, буферизація або досилання).
+157  */
+158 enum class DeliveryOutcome {
+159     DeliveredDirect,
+160     BufferedAfterDirectFailure,
+161     BufferedOffline,
+162     SyncedFromBuffer,
+163     BufferSyncFailed,
+164 };
+165 
+166 struct DeliveryReport {
+167     DeliveryOutcome outcome = DeliveryOutcome::BufferedOffline;
+168     int http_code = 0;
+169     std::size_t delivered_count = 0;
+170 };
+171 
+172 /**
+173  * @brief Координатор доставки та RAM-буферизації телеметрії (спільний для прошивки та unit-тестів).
+174  */
+175 class TelemetryDeliveryCoordinator {
+176 public:
+177     template <std::size_t Capacity, typename SendFn>
+178     static DeliveryReport processMeasurement(
+179         const DeviceConfig& cfg,
+180         RingBuffer<EnergyMeasurement, Capacity>& buffer,
+181         EnergyMeasurement& meas,
+182         bool network_ready,
+183         std::size_t max_batch_size,
+184         SendFn&& send_fn
+185     ) {
+186         DeliveryReport report{};
+187 
+188         // Випадок 1: мережа доступна і буфер порожній -> пряма доставка нового вимірювання
+189         if (network_ready && buffer.isEmpty()) {
+190             meas.is_buffered = false;
+191             std::string response_body;
+192             const int code = send_fn(cfg, std::vector<EnergyMeasurement>{meas}, response_body);
+193             report.http_code = code;
+194             if (code == 200 || code == 201) {
+195                 report.outcome = DeliveryOutcome::DeliveredDirect;
+196                 report.delivered_count = 1;
+197                 return report;
+198             }
+199             // Помилка доставки нового вимірювання -> позначаємо is_buffered=true і додаємо в RAM-буфер
+200             meas.is_buffered = true;
+201             buffer.push(meas);
+202             report.outcome = DeliveryOutcome::BufferedAfterDirectFailure;
+203             return report;
+204         }
+205 
+206         // Випадок 2: офлайн або в буфері вже є черга -> нове вимірювання стає в буфер з is_buffered=true
+207         meas.is_buffered = true;
+208         buffer.push(meas);
+209 
+210         if (!network_ready) {
+211             report.outcome = DeliveryOutcome::BufferedOffline;
+212             return report;
+213         }
+214 
+215         // Спроба дослати батч із початку черги; при помилці записи залишаються в буфері без дублювання
+216         const auto batch = buffer.peekBatch(max_batch_size);
+217         std::string response_body;
+218         const int code = send_fn(cfg, batch, response_body);
+219         report.http_code = code;
+220         if (code == 200 || code == 201) {
+221             buffer.discardFront(batch.size());
+222             report.outcome = DeliveryOutcome::SyncedFromBuffer;
+223             report.delivered_count = batch.size();
+224         } else {
+225             report.outcome = DeliveryOutcome::BufferSyncFailed;
+226         }
+227         return report;
+228     }
+229 };
+230 
+231 }  // namespace energymon
+232 
+233 #endif  // ENERGY_MONITOR_API_CLIENT_H
 Лістинг Б.3 – Основна прошивка мікроконтролера ESP32 (iot/src/main.cpp)
   1 /**
   2  * @file main.cpp
@@ -935,232 +1094,279 @@ reset | без параметрів | Скидання параметрів у N
  27 constexpr int kPinLedBuffer = 4;       // Жовтий LED: у RAM-буфері є несинхронізовані відліки
  28 constexpr int kPinLedAlert = 5;        // Червоний LED: стрибок потужності, перевантаження або напруга
  29 
- 30 constexpr std::size_t kWaveformSamples = 200;
- 31 constexpr std::size_t kMaxSyncBatchSize = 10;
- 32 constexpr int64_t kFallbackEpochUtc = 1795996800;  // 2026-11-30T00:00:00Z
- 33 
- 34 energymon::DeviceConfig g_config;
- 35 energymon::RingBuffer<energymon::EnergyMeasurement, energymon::kDefaultRingBufferCapacity>
- 36     g_ring_buffer;
- 37 
- 38 double g_previous_active_power = 0.0;
- 39 unsigned long g_last_sample_ms = 0;
- 40 std::string g_serial_input_line;
- 41 
- 42 int64_t getCurrentEpochUtc() {
- 43     time_t now = 0;
- 44     time(&now);
- 45     if (now < 1700000000) {
- 46         return kFallbackEpochUtc + static_cast<int64_t>(millis() / 1000UL);
- 47     }
- 48     return static_cast<int64_t>(now);
- 49 }
- 50 
- 51 void connectWifiAndSyncNtp() {
- 52     WiFi.mode(WIFI_STA);
- 53     WiFi.begin(g_config.wifi_ssid.c_str(), g_config.wifi_password.c_str());
- 54     Serial.printf("[WiFi] Підключення до %s", g_config.wifi_ssid.c_str());
- 55 
- 56     unsigned long start_ms = millis();
- 57     while (WiFi.status() != WL_CONNECTED && (millis() - start_ms) < 8000UL) {
- 58         delay(250);
- 59         Serial.print(".");
- 60     }
- 61     Serial.println();
- 62 
- 63     if (WiFi.status() == WL_CONNECTED) {
- 64         Serial.printf("[WiFi] Підключено, IP: %s\n", WiFi.localIP().toString().c_str());
- 65         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
- 66     } else {
- 67         Serial.println("[WiFi] Не вдалося підключитися. Активовано автономну буферизацію в RAM.");
- 68     }
- 69 }
- 70 
- 71 void updateStatusLeds(const energymon::EnergyMeasurement& last_meas, bool is_offline) {
- 72     const bool wifi_ok = (!is_offline) && (WiFi.status() == WL_CONNECTED);
- 73     digitalWrite(kPinLedWifi, wifi_ok ? HIGH : LOW);
- 74     digitalWrite(kPinLedBuffer, g_ring_buffer.isEmpty() ? LOW : HIGH);
- 75     const bool has_alert =
- 76         last_meas.is_spike || last_meas.is_overload || last_meas.is_voltage_alert;
- 77     digitalWrite(kPinLedAlert, has_alert ? HIGH : LOW);
- 78 }
- 79 
- 80 energymon::EnergyMeasurement sampleAndCompute() {
- 81     // Зчитуємо аналогові входи АЦП (у Wokwi потенціометри задають рівень напруги 180..260 В та струму 0..30 А)
- 82     const int raw_u_adc = analogRead(kPinVoltageAdc);
- 83     const int raw_i_adc = analogRead(kPinCurrentAdc);
- 84 
- 85     const double target_u_rms =
- 86         180.0 + (static_cast<double>(raw_u_adc) / energymon::kAdcMaxValue) * 80.0;
- 87     const double target_i_rms =
- 88         (static_cast<double>(raw_i_adc) / energymon::kAdcMaxValue) * 30.0;
+ 30 constexpr std::size_t kMaxSyncBatchSize = 10;
+ 31 constexpr int64_t kFallbackEpochUtc = 1795996800;  // 2026-11-30T00:00:00Z
+ 32 
+ 33 energymon::DeviceConfig g_config;
+ 34 energymon::RingBuffer<energymon::EnergyMeasurement, energymon::kDefaultRingBufferCapacity>
+ 35     g_ring_buffer;
+ 36 
+ 37 double g_previous_active_power = 0.0;
+ 38 unsigned long g_last_sample_ms = 0;
+ 39 std::string g_serial_input_line;
+ 40 
+ 41 int64_t getCurrentEpochUtc() {
+ 42     time_t now = 0;
+ 43     time(&now);
+ 44     if (now < 1700000000) {
+ 45         return kFallbackEpochUtc + static_cast<int64_t>(millis() / 1000UL);
+ 46     }
+ 47     return static_cast<int64_t>(now);
+ 48 }
+ 49 
+ 50 void connectWifiAndSyncNtp() {
+ 51     WiFi.mode(WIFI_STA);
+ 52     WiFi.disconnect(true, true);
+ 53     delay(100);
+ 54     WiFi.begin(g_config.wifi_ssid.c_str(), g_config.wifi_password.c_str());
+ 55     Serial.printf("[WiFi] Підключення до %s", g_config.wifi_ssid.c_str());
+ 56 
+ 57     unsigned long start_ms = millis();
+ 58     while (WiFi.status() != WL_CONNECTED && (millis() - start_ms) < 8000UL) {
+ 59         delay(250);
+ 60         Serial.print(".");
+ 61     }
+ 62     Serial.println();
+ 63 
+ 64     if (WiFi.status() == WL_CONNECTED) {
+ 65         Serial.printf("[WiFi] Підключено, IP: %s\n", WiFi.localIP().toString().c_str());
+ 66         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+ 67         Serial.println("[NTP] Запущено синхронізацію часу UTC.");
+ 68     } else {
+ 69         Serial.println("[WiFi] Не вдалося підключитися. Активовано автономну буферизацію в RAM.");
+ 70     }
+ 71 }
+ 72 
+ 73 void updateStatusLeds(const energymon::EnergyMeasurement& last_meas, bool is_offline) {
+ 74     const bool wifi_ok = (!is_offline) && (WiFi.status() == WL_CONNECTED);
+ 75     digitalWrite(kPinLedWifi, wifi_ok ? HIGH : LOW);
+ 76     digitalWrite(kPinLedBuffer, g_ring_buffer.isEmpty() ? LOW : HIGH);
+ 77     const bool has_alert =
+ 78         last_meas.is_spike || last_meas.is_overload || last_meas.is_voltage_alert;
+ 79     digitalWrite(kPinLedAlert, has_alert ? HIGH : LOW);
+ 80 }
+ 81 
+ 82 void sampleHardwareAdcWaveforms(
+ 83     std::vector<double>& u_wave, std::vector<double>& i_wave
+ 84 ) {
+ 85     u_wave.clear();
+ 86     i_wave.clear();
+ 87     u_wave.reserve(energymon::kAdcSamplesPerWindow);
+ 88     i_wave.reserve(energymon::kAdcSamplesPerWindow);
  89 
- 90     // Імітуємо 2 повних періоди 50 Гц із типовим побутовим cos(phi) ≈ 0.98 (фазовий зсув 0.2 рад)
- 91     std::vector<double> u_wave;
- 92     std::vector<double> i_wave;
- 93     energymon::EnergyMathProcessor::synthesizeAcWaveforms(
- 94         target_u_rms, target_i_rms, 0.20, kWaveformSamples, u_wave, i_wave
- 95     );
- 96 
- 97     return energymon::EnergyMathProcessor::computeFromWaveforms(
- 98         u_wave,
- 99         i_wave,
-100         g_config.voltage_calibration,
-101         g_config.current_calibration,
-102         g_previous_active_power,
-103         g_config.spike_threshold_watts,
-104         g_config.max_current_limit,
-105         g_config.nominal_voltage,
-106         getCurrentEpochUtc(),
-107         3  // Ковзне середнє з вікном 3 для цифрової фільтрації
-108     );
-109 }
-110 
-111 void syncBufferedMeasurements(bool is_offline) {
-112     if (is_offline || WiFi.status() != WL_CONNECTED || g_ring_buffer.isEmpty()) {
-113         return;
-114     }
-115 
-116     auto batch = g_ring_buffer.peekBatch(kMaxSyncBatchSize);
-117     std::string response_body;
-118     const int http_code =
-119         energymon::TelemetryApiClient::sendBatch(g_config, batch, response_body);
-120 
-121     if (http_code == 200 || http_code == 201) {
-122         g_ring_buffer.discardFront(batch.size());
-123         Serial.printf(
-124             "[SYNC] Успішно доставлено %u відліків (HTTP %d). Залишок у RAM-буфері: %u\n",
-125             static_cast<unsigned>(batch.size()),
-126             http_code,
-127             static_cast<unsigned>(g_ring_buffer.size())
-128         );
-129     } else {
-130         Serial.printf(
-131             "[SYNC] Помилка доставки (код %d). Записи збережено у RAM-буфері (%u/%u).\n",
-132             http_code,
-133             static_cast<unsigned>(g_ring_buffer.size()),
-134             static_cast<unsigned>(g_ring_buffer.capacity())
-135         );
-136     }
-137 }
-138 
-139 void handleSerialCli() {
-140     while (Serial.available() > 0) {
-141         const char ch = static_cast<char>(Serial.read());
-142         if (ch == '\r') {
-143             continue;
-144         }
-145         if (ch != '\n') {
-146             g_serial_input_line.push_back(ch);
-147             continue;
-148         }
-149 
-150         const auto res =
-151             energymon::DeviceConfigManager::applyCommand(g_config, g_serial_input_line);
-152         g_serial_input_line.clear();
-153 
-154         if (!res.message.empty()) {
-155             Serial.println(res.message.c_str());
-156         }
-157         if (res.config_changed) {
-158             energymon::DeviceConfigManager::saveToNvs(g_config);
-159             Serial.println("[NVS] Налаштування збережено в енергонезалежну пам'ять.");
-160         }
-161         if (res.request_status) {
-162             Serial.printf(
-163                 "[STATUS] WiFi=%s | OfflineSim=%s | LastPower=%.2f W | Buffer=%u/%u (overflow=%u)\n",
-164                 (WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED"),
-165                 (g_config.simulate_offline ? "ON" : "OFF"),
-166                 g_previous_active_power,
-167                 static_cast<unsigned>(g_ring_buffer.size()),
-168                 static_cast<unsigned>(g_ring_buffer.capacity()),
-169                 static_cast<unsigned>(g_ring_buffer.overflowCount())
-170             );
+ 90     // Зчитування 200 пар миттєвих відліків за 40 мс (крок 200 мкс = 2 періоди мережі 50 Гц)
+ 91     const unsigned long start_us = micros();
+ 92     for (std::size_t k = 0; k < energymon::kAdcSamplesPerWindow; ++k) {
+ 93         const unsigned long target_us =
+ 94             start_us + static_cast<unsigned long>(k) * energymon::kAdcSamplePeriodUs;
+ 95         while (static_cast<long>(micros() - target_us) < 0) {
+ 96             // Очікування точного моменту дискретизації
+ 97         }
+ 98         const int raw_u = analogRead(kPinVoltageAdc);
+ 99         const int raw_i = analogRead(kPinCurrentAdc);
+100         u_wave.push_back(energymon::EnergyMathProcessor::convertAdcCountsToVolts(raw_u));
+101         i_wave.push_back(energymon::EnergyMathProcessor::convertAdcCountsToVolts(raw_i));
+102     }
+103 }
+104 
+105 void sampleWokwiSimulationWaveforms(
+106     std::vector<double>& u_wave, std::vector<double>& i_wave
+107 ) {
+108     // Окремий режим симуляції Wokwi: потенціометри задають рівень U_rms (180..260 В) та I_rms (0..30 А)
+109     const int raw_u_adc = analogRead(kPinVoltageAdc);
+110     const int raw_i_adc = analogRead(kPinCurrentAdc);
+111 
+112     const double target_u_rms =
+113         180.0 + (static_cast<double>(raw_u_adc) / energymon::kAdcMaxValue) * 80.0;
+114     const double target_i_rms =
+115         (static_cast<double>(raw_i_adc) / energymon::kAdcMaxValue) * 30.0;
+116 
+117     energymon::EnergyMathProcessor::synthesizeAcWaveforms(
+118         target_u_rms, target_i_rms, 0.20, energymon::kAdcSamplesPerWindow, u_wave, i_wave
+119     );
+120 }
+121 
+122 energymon::EnergyMeasurement sampleAndCompute() {
+123     std::vector<double> u_wave;
+124     std::vector<double> i_wave;
+125 
+126     if (g_config.simulation_mode) {
+127         sampleWokwiSimulationWaveforms(u_wave, i_wave);
+128     } else {
+129         sampleHardwareAdcWaveforms(u_wave, i_wave);
+130     }
+131 
+132     return energymon::EnergyMathProcessor::computeFromWaveforms(
+133         u_wave,
+134         i_wave,
+135         g_config.voltage_calibration,
+136         g_config.current_calibration,
+137         g_previous_active_power,
+138         g_config.spike_threshold_watts,
+139         g_config.max_current_limit,
+140         g_config.nominal_voltage,
+141         getCurrentEpochUtc(),
+142         3  // Ковзне середнє з вікном 3 для цифрової фільтрації
+143     );
+144 }
+145 
+146 void handleSerialCli() {
+147     while (Serial.available() > 0) {
+148         const char ch = static_cast<char>(Serial.read());
+149         if (ch == '\r') {
+150             continue;
+151         }
+152         if (ch != '\n') {
+153             g_serial_input_line.push_back(ch);
+154             continue;
+155         }
+156 
+157         const auto res =
+158             energymon::DeviceConfigManager::applyCommand(g_config, g_serial_input_line);
+159         g_serial_input_line.clear();
+160 
+161         if (!res.message.empty()) {
+162             Serial.println(res.message.c_str());
+163         }
+164         if (res.config_changed) {
+165             energymon::DeviceConfigManager::saveToNvs(g_config);
+166             Serial.println("[NVS] Налаштування збережено в енергонезалежну пам'ять.");
+167         }
+168         if (res.wifi_changed) {
+169             Serial.println("[WiFi] Застосування нових параметрів Wi-Fi та повторна ініціалізація NTP...");
+170             connectWifiAndSyncNtp();
 171         }
-172         if (res.request_buffer_info) {
+172         if (res.request_status) {
 173             Serial.printf(
-174                 "[BUFFER] Заповнення RAM-буфера: %u / %u записів (перезаписів: %u)\n",
-175                 static_cast<unsigned>(g_ring_buffer.size()),
-176                 static_cast<unsigned>(g_ring_buffer.capacity()),
-177                 static_cast<unsigned>(g_ring_buffer.overflowCount())
-178             );
-179         }
-180     }
-181 }
-182 
-183 }  // namespace
-184 
-185 void setup() {
-186     Serial.begin(115200);
-187     delay(200);
-188 
-189     pinMode(kPinOfflineSwitch, INPUT_PULLUP);
-190     pinMode(kPinLedWifi, OUTPUT);
-191     pinMode(kPinLedBuffer, OUTPUT);
-192     pinMode(kPinLedAlert, OUTPUT);
+174                 "[STATUS] WiFi=%s | OfflineSim=%s | LastPower=%.2f W | Buffer=%u/%u (overflow=%u)\n",
+175                 (WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED"),
+176                 (g_config.simulate_offline ? "ON" : "OFF"),
+177                 g_previous_active_power,
+178                 static_cast<unsigned>(g_ring_buffer.size()),
+179                 static_cast<unsigned>(g_ring_buffer.capacity()),
+180                 static_cast<unsigned>(g_ring_buffer.overflowCount())
+181             );
+182         }
+183         if (res.request_buffer_info) {
+184             Serial.printf(
+185                 "[BUFFER] Заповнення RAM-буфера: %u / %u записів (перезаписів: %u)\n",
+186                 static_cast<unsigned>(g_ring_buffer.size()),
+187                 static_cast<unsigned>(g_ring_buffer.capacity()),
+188                 static_cast<unsigned>(g_ring_buffer.overflowCount())
+189             );
+190         }
+191     }
+192 }
 193 
-194     analogReadResolution(12);
+194 }  // namespace
 195 
-196     energymon::DeviceConfigManager::loadFromNvs(g_config);
-197     Serial.println("\n====================================================");
-198     Serial.println("  EnergyMonitor IoT Client (ESP32) — Lab 4 Firmware ");
-199     Serial.println("====================================================");
-200     Serial.print(energymon::DeviceConfigManager::formatConfigSummary(g_config).c_str());
-201     Serial.println("Введіть 'help' у Serial-консолі для налаштування пристрою.");
-202 
-203     connectWifiAndSyncNtp();
-204 }
-205 
-206 void loop() {
-207     handleSerialCli();
-208 
-209     const unsigned long now_ms = millis();
-210     const unsigned long interval_ms =
-211         static_cast<unsigned long>(g_config.sampling_interval_sec) * 1000UL;
-212 
-213     if (now_ms - g_last_sample_ms < interval_ms) {
-214         delay(20);
-215         return;
-216     }
-217     g_last_sample_ms = now_ms;
-218 
-219     const bool hardware_offline = (digitalRead(kPinOfflineSwitch) == LOW);
-220     const bool is_offline = g_config.simulate_offline || hardware_offline;
-221 
-222     energymon::EnergyMeasurement meas = sampleAndCompute();
-223     g_previous_active_power = meas.active_power;
-224 
-225     const bool network_ready = (!is_offline) && (WiFi.status() == WL_CONNECTED);
-226     meas.is_buffered = !network_ready;
-227 
-228     Serial.printf(
-229         "[MEAS] %s | U=%.2f V | I=%.3f A | P=%.2f W | cos(phi)=%.3f | buf=%s%s%s%s\n",
-230         energymon::TelemetryApiClient::formatIso8601Utc(meas.epoch_utc).c_str(),
-231         meas.voltage_rms,
-232         meas.current_rms,
-233         meas.active_power,
-234         meas.power_factor,
-235         meas.is_buffered ? "true" : "false",
-236         meas.is_spike ? " [SPIKE]" : "",
-237         meas.is_overload ? " [OVERLOAD]" : "",
-238         meas.is_voltage_alert ? " [VOLTAGE_ALERT]" : ""
-239     );
-240 
-241     if (network_ready && g_ring_buffer.isEmpty()) {
-242         std::string resp;
-243         const int code = energymon::TelemetryApiClient::sendBatch(g_config, {meas}, resp);
-244         if (code != 200 && code != 201) {
-245             meas.is_buffered = true;
-246             g_ring_buffer.push(meas);
-247             Serial.printf("[API] Сервер недоступний (код %d) -> збережено у RAM-буфер.\n", code);
+196 void setup() {
+197     Serial.begin(115200);
+198     delay(200);
+199 
+200     pinMode(kPinOfflineSwitch, INPUT_PULLUP);
+201     pinMode(kPinLedWifi, OUTPUT);
+202     pinMode(kPinLedBuffer, OUTPUT);
+203     pinMode(kPinLedAlert, OUTPUT);
+204 
+205     analogReadResolution(12);
+206 
+207     energymon::DeviceConfigManager::loadFromNvs(g_config);
+208     Serial.println("\n====================================================");
+209     Serial.println("  EnergyMonitor IoT Client (ESP32) — Lab 4 Firmware ");
+210     Serial.println("====================================================");
+211     Serial.print(energymon::DeviceConfigManager::formatConfigSummary(g_config).c_str());
+212     Serial.println("Введіть 'help' у Serial-консолі для налаштування пристрою.");
+213 
+214     connectWifiAndSyncNtp();
+215 }
+216 
+217 void loop() {
+218     handleSerialCli();
+219 
+220     const unsigned long now_ms = millis();
+221     const unsigned long interval_ms =
+222         static_cast<unsigned long>(g_config.sampling_interval_sec) * 1000UL;
+223 
+224     if (now_ms - g_last_sample_ms < interval_ms) {
+225         delay(20);
+226         return;
+227     }
+228     g_last_sample_ms = now_ms;
+229 
+230     const bool hardware_offline = (digitalRead(kPinOfflineSwitch) == LOW);
+231     const bool is_offline = g_config.simulate_offline || hardware_offline;
+232 
+233     energymon::EnergyMeasurement meas = sampleAndCompute();
+234     g_previous_active_power = meas.active_power;
+235 
+236     const bool network_ready = (!is_offline) && (WiFi.status() == WL_CONNECTED);
+237 
+238     const auto report = energymon::TelemetryDeliveryCoordinator::processMeasurement(
+239         g_config,
+240         g_ring_buffer,
+241         meas,
+242         network_ready,
+243         kMaxSyncBatchSize,
+244         [](const energymon::DeviceConfig& cfg,
+245            const std::vector<energymon::EnergyMeasurement>& batch,
+246            std::string& resp) {
+247             return energymon::TelemetryApiClient::sendBatch(cfg, batch, resp);
 248         }
-249     } else {
-250         g_ring_buffer.push(meas);
-251         syncBufferedMeasurements(is_offline);
-252     }
-253 
-254     updateStatusLeds(meas, is_offline);
-255 }
+249     );
+250 
+251     Serial.printf(
+252         "[MEAS] %s | U=%.2f V | I=%.3f A | P=%.2f W | cos(phi)=%.3f | buf=%s%s%s%s\n",
+253         energymon::TelemetryApiClient::formatIso8601Utc(meas.epoch_utc).c_str(),
+254         meas.voltage_rms,
+255         meas.current_rms,
+256         meas.active_power,
+257         meas.power_factor,
+258         meas.is_buffered ? "true" : "false",
+259         meas.is_spike ? " [SPIKE]" : "",
+260         meas.is_overload ? " [OVERLOAD]" : "",
+261         meas.is_voltage_alert ? " [VOLTAGE_ALERT]" : ""
+262     );
+263 
+264     switch (report.outcome) {
+265         case energymon::DeliveryOutcome::DeliveredDirect:
+266             Serial.printf("[API] Пряма доставка HTTPS успішна (HTTP %d).\n", report.http_code);
+267             break;
+268         case energymon::DeliveryOutcome::BufferedAfterDirectFailure:
+269             Serial.printf(
+270                 "[API] Помилка прямої доставки (код %d) -> запис збережено у RAM-буфер (%u/%u).\n",
+271                 report.http_code,
+272                 static_cast<unsigned>(g_ring_buffer.size()),
+273                 static_cast<unsigned>(g_ring_buffer.capacity())
+274             );
+275             break;
+276         case energymon::DeliveryOutcome::BufferedOffline:
+277             Serial.printf(
+278                 "[BUF] Офлайн-режим -> запис збережено у RAM-буфер (%u/%u).\n",
+279                 static_cast<unsigned>(g_ring_buffer.size()),
+280                 static_cast<unsigned>(g_ring_buffer.capacity())
+281             );
+282             break;
+283         case energymon::DeliveryOutcome::SyncedFromBuffer:
+284             Serial.printf(
+285                 "[SYNC] Доставлено %u буферизованих відліків (HTTP %d). Залишок: %u\n",
+286                 static_cast<unsigned>(report.delivered_count),
+287                 report.http_code,
+288                 static_cast<unsigned>(g_ring_buffer.size())
+289             );
+290             break;
+291         case energymon::DeliveryOutcome::BufferSyncFailed:
+292             Serial.printf(
+293                 "[SYNC] Помилка досилання буфера (код %d). Записи залишено в черзі (%u/%u).\n",
+294                 report.http_code,
+295                 static_cast<unsigned>(g_ring_buffer.size()),
+296                 static_cast<unsigned>(g_ring_buffer.capacity())
+297             );
+298             break;
+299     }
+300 
+301     updateStatusLeds(meas, is_offline);
+302 }
 
 ДОДАТОК В
 Програмний код модульного тестування IoT-клієнта (C++17)
@@ -1219,126 +1425,271 @@ reset | без параметрів | Скидання параметрів у N
  52     // 3. Перевантаження струмом (> 25 А) та знижена напруга (< 207 В за ДСТУ EN 50160)
  53     EnergyMathProcessor::synthesizeAcWaveforms(195.0, 28.0, 0.0, 200, u_wave, i_wave);
  54     auto m3 = EnergyMathProcessor::computeFromWaveforms(
- 55         u_wave, i_wave, 1.0, 1.0, 1000.0, 800.0, 25.0, 230.0, 1795996810
+ 55         u_wave, i_wave, 1.0, 1.0, 1000.0, 800.0, 25.0, 230.0, 1795996810, 3
  56     );
  57     assert(m3.is_overload == true);
  58     assert(m3.is_voltage_alert == true);
  59 
- 60     std::cout << "[PASS] testRmsAndActivePowerMath\n";
- 61 }
- 62 
- 63 static void testRingBufferOfflineStorageAndWrapAround() {
- 64     RingBuffer<EnergyMeasurement, 3> buf;
- 65     assert(buf.isEmpty());
- 66     assert(buf.capacity() == 3);
+ 60     // 4. Перевірка цифрової фільтрації ковзним середнім із вікном 3 на зашумленому сигналі
+ 61     const std::vector<double> noisy = {0.0, 9.0, 0.0, 9.0, 0.0, 9.0};
+ 62     const auto smoothed = EnergyMathProcessor::applyMovingAverage(noisy, 3);
+ 63     assert(smoothed.size() == noisy.size());
+ 64     assert(approxEqual(smoothed[2], 3.0, 0.001));
+ 65     assert(approxEqual(smoothed[3], 6.0, 0.001));
+ 66     assert(approxEqual(smoothed[4], 3.0, 0.001));
  67 
- 68     EnergyMeasurement e1{};
- 69     e1.epoch_utc = 100;
- 70     e1.active_power = 500.0;
- 71     e1.is_buffered = true;
- 72 
- 73     EnergyMeasurement e2{};
- 74     e2.epoch_utc = 105;
- 75     e2.active_power = 1500.0;
- 76     e2.is_buffered = true;
- 77 
- 78     EnergyMeasurement e3{};
- 79     e3.epoch_utc = 110;
- 80     e3.active_power = 2200.0;
- 81     e3.is_buffered = true;
- 82 
- 83     EnergyMeasurement e4{};
- 84     e4.epoch_utc = 115;
- 85     e4.active_power = 800.0;
- 86     e4.is_buffered = true;
- 87 
- 88     assert(buf.push(e1) == false);
- 89     assert(buf.push(e2) == false);
- 90     assert(buf.push(e3) == false);
- 91     assert(buf.isFull());
- 92 
- 93     // 4-й запис має перезаписати найстаріший (e1) та збільшити overflowCount
- 94     assert(buf.push(e4) == true);
- 95     assert(buf.size() == 3);
- 96     assert(buf.overflowCount() == 1);
- 97 
- 98     auto batch = buf.peekBatch(2);
- 99     assert(batch.size() == 2);
-100     assert(batch[0].epoch_utc == 105);
-101     assert(batch[1].epoch_utc == 110);
-102 
-103     // Після підтвердження HTTP 201 видаляємо доставлені 2 записи
-104     assert(buf.discardFront(2) == 2);
-105     assert(buf.size() == 1);
-106 
-107     EnergyMeasurement last{};
-108     assert(buf.pop(last) == true);
-109     assert(last.epoch_utc == 115);
-110     assert(buf.isEmpty());
-111 
-112     std::cout << "[PASS] testRingBufferOfflineStorageAndWrapAround\n";
-113 }
-114 
-115 static void testDeviceConfigCliAndValidation() {
-116     DeviceConfig cfg;
-117     auto r1 = DeviceConfigManager::applyCommand(cfg, "set wifi HomeNet SecretPass");
-118     assert(r1.ok && r1.config_changed);
-119     assert(cfg.wifi_ssid == "HomeNet");
-120     assert(cfg.wifi_password == "SecretPass");
-121 
-122     auto r2 = DeviceConfigManager::applyCommand(
-123         cfg, "set url https://api.energymon.localhost/api/v1/telemetry/ingest"
-124     );
-125     assert(r2.ok && r2.config_changed);
-126 
-127     auto r3 = DeviceConfigManager::applyCommand(cfg, "set interval 10");
-128     assert(r3.ok && cfg.sampling_interval_sec == 10);
-129 
-130     auto r_bad_interval = DeviceConfigManager::applyCommand(cfg, "set interval 500");
-131     assert(!r_bad_interval.ok);
-132     assert(cfg.sampling_interval_sec == 10);
+ 68     // Згладжування з вікном 3 зменшує високочастотні викиди АЦП у розрахунку RMS
+ 69     EnergyMathProcessor::synthesizeAcWaveforms(230.0, 10.0, 0.0, 200, u_wave, i_wave);
+ 70     std::vector<double> u_noisy = u_wave;
+ 71     for (std::size_t k = 0; k < u_noisy.size(); ++k) {
+ 72         u_noisy[k] += (k % 2 == 0) ? 30.0 : -30.0;
+ 73     }
+ 74     auto m_raw = EnergyMathProcessor::computeFromWaveforms(
+ 75         u_noisy, i_wave, 1.0, 1.0, 0.0, 800.0, 25.0, 230.0, 1795996815, 1
+ 76     );
+ 77     auto m_filt = EnergyMathProcessor::computeFromWaveforms(
+ 78         u_noisy, i_wave, 1.0, 1.0, 0.0, 800.0, 25.0, 230.0, 1795996815, 3
+ 79     );
+ 80     assert(std::fabs(m_filt.voltage_rms - 230.0) < std::fabs(m_raw.voltage_rms - 230.0));
+ 81 
+ 82     // 5. Перевірка перетворення 200 пар сирих 12-бітних відліків АЦП та калібрування
+ 83     std::vector<double> adc_u;
+ 84     std::vector<double> adc_i;
+ 85     adc_u.reserve(kAdcSamplesPerWindow);
+ 86     adc_i.reserve(kAdcSamplesPerWindow);
+ 87     for (std::size_t k = 0; k < kAdcSamplesPerWindow; ++k) {
+ 88         const double angle = (4.0 * kPi * static_cast<double>(k)) / static_cast<double>(kAdcSamplesPerWindow);
+ 89         const int raw_u = static_cast<int>(std::lround(2048.0 + 1000.0 * std::sin(angle)));
+ 90         const int raw_i = static_cast<int>(std::lround(2048.0 + 500.0 * std::sin(angle)));
+ 91         adc_u.push_back(EnergyMathProcessor::convertAdcCountsToVolts(raw_u));
+ 92         adc_i.push_back(EnergyMathProcessor::convertAdcCountsToVolts(raw_i));
+ 93     }
+ 94     auto m_hw = EnergyMathProcessor::computeFromWaveforms(
+ 95         adc_u, adc_i, 403.5, 35.1, 0.0, 800.0, 25.0, 230.0, 1795996820, 3
+ 96     );
+ 97     assert(m_hw.voltage_rms > 220.0 && m_hw.voltage_rms < 240.0);
+ 98     assert(m_hw.current_rms > 9.5 && m_hw.current_rms < 10.5);
+ 99     assert(approxEqual(m_hw.power_factor, 1.0, 0.02));
+100 
+101     std::cout << "[PASS] testRmsAndActivePowerMath\n";
+102 }
+103 
+104 static void testRingBufferOfflineStorageAndWrapAround() {
+105     RingBuffer<EnergyMeasurement, 3> buf;
+106     assert(buf.isEmpty());
+107     assert(buf.capacity() == 3);
+108 
+109     EnergyMeasurement e1{};
+110     e1.epoch_utc = 100;
+111     e1.active_power = 500.0;
+112     e1.is_buffered = true;
+113 
+114     EnergyMeasurement e2{};
+115     e2.epoch_utc = 105;
+116     e2.active_power = 1500.0;
+117     e2.is_buffered = true;
+118 
+119     EnergyMeasurement e3{};
+120     e3.epoch_utc = 110;
+121     e3.active_power = 2200.0;
+122     e3.is_buffered = true;
+123 
+124     EnergyMeasurement e4{};
+125     e4.epoch_utc = 115;
+126     e4.active_power = 800.0;
+127     e4.is_buffered = true;
+128 
+129     assert(buf.push(e1) == false);
+130     assert(buf.push(e2) == false);
+131     assert(buf.push(e3) == false);
+132     assert(buf.isFull());
 133 
-134     auto r_cal = DeviceConfigManager::applyCommand(cfg, "set cal 1.02 0.98");
-135     assert(r_cal.ok && approxEqual(cfg.voltage_calibration, 1.02, 0.001));
-136 
-137     auto r_off = DeviceConfigManager::applyCommand(cfg, "offline on");
-138     assert(r_off.ok && cfg.simulate_offline == true);
-139 
-140     auto r_reset = DeviceConfigManager::applyCommand(cfg, "reset");
-141     assert(r_reset.ok && cfg.sampling_interval_sec == 5 && !cfg.simulate_offline);
-142 
-143     std::cout << "[PASS] testDeviceConfigCliAndValidation\n";
-144 }
-145 
-146 static void testJsonPayloadCompatibilityWithFastApi() {
-147     EnergyMeasurement s{};
-148     s.epoch_utc = 1795996800;  // 2026-11-30T00:00:00Z
-149     s.voltage_rms = 229.50;
-150     s.current_rms = 10.250;
-151     s.active_power = 2305.45;
-152     s.power_factor = 0.980;
-153     s.is_buffered = true;
-154 
-155     const std::string iso = TelemetryApiClient::formatIso8601Utc(s.epoch_utc);
-156     assert(iso == "2026-11-30T00:00:00Z");
-157 
-158     const std::string json = TelemetryApiClient::buildIngestPayloadJson({s});
-159     assert(json.find("\"samples\":[{") != std::string::npos);
-160     assert(json.find("\"recorded_at\":\"2026-11-30T00:00:00Z\"") != std::string::npos);
-161     assert(json.find("\"voltage_rms\":229.50") != std::string::npos);
-162     assert(json.find("\"current_rms\":10.250") != std::string::npos);
-163     assert(json.find("\"active_power\":2305.45") != std::string::npos);
-164     assert(json.find("\"power_factor\":0.980") != std::string::npos);
-165     assert(json.find("\"is_buffered\":true") != std::string::npos);
-166 
-167     std::cout << "[PASS] testJsonPayloadCompatibilityWithFastApi\n";
-168 }
-169 
-170 int main() {
-171     testRmsAndActivePowerMath();
-172     testRingBufferOfflineStorageAndWrapAround();
-173     testDeviceConfigCliAndValidation();
-174     testJsonPayloadCompatibilityWithFastApi();
-175     std::cout << "All 4 IoT C++ test suites passed!\n";
-176     return 0;
-177 }
+134     // 4-й запис має перезаписати найстаріший (e1) та збільшити overflowCount
+135     assert(buf.push(e4) == true);
+136     assert(buf.size() == 3);
+137     assert(buf.overflowCount() == 1);
+138 
+139     auto batch = buf.peekBatch(2);
+140     assert(batch.size() == 2);
+141     assert(batch[0].epoch_utc == 105);
+142     assert(batch[1].epoch_utc == 110);
+143 
+144     // Після підтвердження HTTP 201 видаляємо доставлені 2 записи
+145     assert(buf.discardFront(2) == 2);
+146     assert(buf.size() == 1);
+147 
+148     EnergyMeasurement last{};
+149     assert(buf.pop(last) == true);
+150     assert(last.epoch_utc == 115);
+151     assert(buf.isEmpty());
+152 
+153     std::cout << "[PASS] testRingBufferOfflineStorageAndWrapAround\n";
+154 }
+155 
+156 static void testDeviceConfigCliAndValidation() {
+157     DeviceConfig cfg;
+158     assert(cfg.allow_insecure_tls == false);
+159     assert(!cfg.trusted_ca_pem.empty());
+160 
+161     auto r1 = DeviceConfigManager::applyCommand(cfg, "set wifi HomeNet SecretPass");
+162     assert(r1.ok && r1.config_changed && r1.wifi_changed);
+163     assert(cfg.wifi_ssid == "HomeNet");
+164     assert(cfg.wifi_password == "SecretPass");
+165 
+166     // HTTP заборонено для передачі X-Device-Token
+167     auto r_http = DeviceConfigManager::applyCommand(
+168         cfg, "set url http://insecure.example.com/api/v1/telemetry/ingest"
+169     );
+170     assert(!r_http.ok && !r_http.config_changed);
+171 
+172     auto r2 = DeviceConfigManager::applyCommand(
+173         cfg, "set url https://api.energymon.localhost/api/v1/telemetry/ingest"
+174     );
+175     assert(r2.ok && r2.config_changed && !r2.wifi_changed);
+176 
+177     auto r3 = DeviceConfigManager::applyCommand(cfg, "set interval 10");
+178     assert(r3.ok && !r3.wifi_changed && cfg.sampling_interval_sec == 10);
+179 
+180     auto r_bad_interval = DeviceConfigManager::applyCommand(cfg, "set interval 500");
+181     assert(!r_bad_interval.ok);
+182     assert(cfg.sampling_interval_sec == 10);
+183 
+184     auto r_cal = DeviceConfigManager::applyCommand(cfg, "set cal 1.02 0.98");
+185     assert(r_cal.ok && approxEqual(cfg.voltage_calibration, 1.02, 0.001));
+186 
+187     auto r_mode_sim = DeviceConfigManager::applyCommand(cfg, "set mode sim");
+188     assert(r_mode_sim.ok && cfg.simulation_mode == true);
+189     auto r_mode_hw = DeviceConfigManager::applyCommand(cfg, "set mode hw");
+190     assert(r_mode_hw.ok && cfg.simulation_mode == false);
+191 
+192     auto r_off = DeviceConfigManager::applyCommand(cfg, "offline on");
+193     assert(r_off.ok && cfg.simulate_offline == true);
+194 
+195     auto r_reset = DeviceConfigManager::applyCommand(cfg, "reset");
+196     assert(r_reset.ok && r_reset.wifi_changed && cfg.sampling_interval_sec == 5 && !cfg.simulate_offline);
+197 
+198     std::cout << "[PASS] testDeviceConfigCliAndValidation\n";
+199 }
+200 
+201 static void testTlsTransportValidationAndJsonPayload() {
+202     DeviceConfig cfg;
+203     assert(TelemetryApiClient::isHttpsEndpoint(cfg.api_endpoint) == true);
+204     assert(TelemetryApiClient::validateTransportConfig(cfg) == 0);
+205 
+206     cfg.api_endpoint = "http://plain.example.com/api/v1/telemetry/ingest";
+207     assert(TelemetryApiClient::isHttpsEndpoint(cfg.api_endpoint) == false);
+208     assert(TelemetryApiClient::validateTransportConfig(cfg) == -3);
+209 
+210     cfg.api_endpoint = "https://api.energymon.localhost/api/v1/telemetry/ingest";
+211     cfg.trusted_ca_pem.clear();
+212     assert(TelemetryApiClient::validateTransportConfig(cfg) == -4);
+213 
+214     EnergyMeasurement s{};
+215     s.epoch_utc = 1795996800;  // 2026-11-30T00:00:00Z
+216     s.voltage_rms = 229.50;
+217     s.current_rms = 10.250;
+218     s.active_power = 2305.45;
+219     s.power_factor = 0.980;
+220     s.is_buffered = true;
+221 
+222     const std::string iso = TelemetryApiClient::formatIso8601Utc(s.epoch_utc);
+223     assert(iso == "2026-11-30T00:00:00Z");
+224 
+225     const std::string json = TelemetryApiClient::buildIngestPayloadJson({s});
+226     assert(json.find("\"samples\":[{") != std::string::npos);
+227     assert(json.find("\"recorded_at\":\"2026-11-30T00:00:00Z\"") != std::string::npos);
+228     assert(json.find("\"voltage_rms\":229.50") != std::string::npos);
+229     assert(json.find("\"current_rms\":10.250") != std::string::npos);
+230     assert(json.find("\"active_power\":2305.45") != std::string::npos);
+231     assert(json.find("\"power_factor\":0.980") != std::string::npos);
+232     assert(json.find("\"is_buffered\":true") != std::string::npos);
+233 
+234     std::cout << "[PASS] testTlsTransportValidationAndJsonPayload\n";
+235 }
+236 
+237 static void testDeliveryErrorsRetryAndBufferedFlag() {
+238     DeviceConfig cfg;
+239     RingBuffer<EnergyMeasurement, 10> buf;
+240     std::vector<EnergyMeasurement> delivered_on_server;
+241     int next_http_code = 201;
+242 
+243     auto mock_send = [&](const DeviceConfig&,
+244                          const std::vector<EnergyMeasurement>& batch,
+245                          std::string&) -> int {
+246         if (next_http_code == 200 || next_http_code == 201) {
+247             for (const auto& item : batch) {
+248                 delivered_on_server.push_back(item);
+249             }
+250         }
+251         return next_http_code;
+252     };
+253 
+254     // 1. Пряма доставка при порожньому буфері -> is_buffered == false
+255     EnergyMeasurement m1{};
+256     m1.epoch_utc = 1000;
+257     m1.active_power = 500.0;
+258     auto rep1 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m1, true, 5, mock_send);
+259     assert(rep1.outcome == DeliveryOutcome::DeliveredDirect);
+260     assert(buf.isEmpty());
+261     assert(delivered_on_server.size() == 1);
+262     assert(delivered_on_server[0].is_buffered == false);
+263 
+264     // 2. Помилка HTTP 500 при прямій доставці -> збереження в буфер із is_buffered == true
+265     next_http_code = 500;
+266     EnergyMeasurement m2{};
+267     m2.epoch_utc = 1005;
+268     m2.active_power = 600.0;
+269     auto rep2 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m2, true, 5, mock_send);
+270     assert(rep2.outcome == DeliveryOutcome::BufferedAfterDirectFailure);
+271     assert(rep2.http_code == 500);
+272     assert(m2.is_buffered == true);
+273     assert(buf.size() == 1);
+274 
+275     // 3. Офлайн-вимірювання -> додається в буфер із is_buffered == true
+276     EnergyMeasurement m3{};
+277     m3.epoch_utc = 1010;
+278     m3.active_power = 700.0;
+279     auto rep3 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m3, false, 5, mock_send);
+280     assert(rep3.outcome == DeliveryOutcome::BufferedOffline);
+281     assert(m3.is_buffered == true);
+282     assert(buf.size() == 2);
+283 
+284     // 4. Зв'язок відновився, але сервер повернув HTTP 503 -> нове m4 стає в чергу з is_buffered == true,
+285     //    а попередні записи залишаються в буфері без дублювання (усього 3 записи: m2, m3, m4)
+286     next_http_code = 503;
+287     EnergyMeasurement m4{};
+288     m4.epoch_utc = 1015;
+289     m4.active_power = 800.0;
+290     auto rep4 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m4, true, 5, mock_send);
+291     assert(rep4.outcome == DeliveryOutcome::BufferSyncFailed);
+292     assert(m4.is_buffered == true);
+293     assert(buf.size() == 3);
+294 
+295     // 5. Сервер повернув HTTP 201 -> m5 стає в чергу з is_buffered == true, усі 4 записи (m2..m5)
+296     //    доставляються пакетом у FIFO-порядку без втрат та з is_buffered == true
+297     next_http_code = 201;
+298     EnergyMeasurement m5{};
+299     m5.epoch_utc = 1020;
+300     m5.active_power = 900.0;
+301     auto rep5 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m5, true, 10, mock_send);
+302     assert(rep5.outcome == DeliveryOutcome::SyncedFromBuffer);
+303     assert(rep5.delivered_count == 4);
+304     assert(buf.isEmpty());
+305     assert(delivered_on_server.size() == 5);
+306     assert(delivered_on_server[1].epoch_utc == 1005 && delivered_on_server[1].is_buffered == true);
+307     assert(delivered_on_server[2].epoch_utc == 1010 && delivered_on_server[2].is_buffered == true);
+308     assert(delivered_on_server[3].epoch_utc == 1015 && delivered_on_server[3].is_buffered == true);
+309     assert(delivered_on_server[4].epoch_utc == 1020 && delivered_on_server[4].is_buffered == true);
+310 
+311     std::cout << "[PASS] testDeliveryErrorsRetryAndBufferedFlag\n";
+312 }
+313 
+314 int main() {
+315     testRmsAndActivePowerMath();
+316     testRingBufferOfflineStorageAndWrapAround();
+317     testDeviceConfigCliAndValidation();
+318     testTlsTransportValidationAndJsonPayload();
+319     testDeliveryErrorsRetryAndBufferedFlag();
+320     std::cout << "All 5 IoT C++ test suites passed!\n";
+321     return 0;
+322 }

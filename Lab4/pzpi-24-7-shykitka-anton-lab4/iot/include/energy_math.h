@@ -19,6 +19,8 @@ namespace energymon {
 constexpr double kAdcMaxValue = 4095.0;
 constexpr double kAdcVrefVolts = 3.3;
 constexpr double kGridFrequencyHz = 50.0;
+constexpr std::size_t kAdcSamplesPerWindow = 200;  // 200 пар за 40 мс = 2 повні періоди 50 Гц
+constexpr uint32_t kAdcSamplePeriodUs = 200;       // Крок дискретизації 200 мкс (5 кГц)
 constexpr double kVoltageToleranceRatio = 0.10;
 constexpr double kCurrentNoiseFloorAmps = 0.05;
 constexpr double kPi = 3.14159265358979323846;
@@ -44,6 +46,14 @@ struct EnergyMeasurement {
  */
 class EnergyMathProcessor {
 public:
+    /**
+     * @brief Переводить сирий 12-бітний код АЦП ESP32 (0..4095) у напругу (0..3.3 В).
+     */
+    static double convertAdcCountsToVolts(int raw_adc) {
+        const double clamped = std::clamp(static_cast<double>(raw_adc), 0.0, kAdcMaxValue);
+        return (clamped / kAdcMaxValue) * kAdcVrefVolts;
+    }
+
     /**
      * @brief Усуває постійну складову (DC-offset 1.65 В) із масиву відліків АЦП.
      */
