@@ -47,7 +47,12 @@ from app.modules.tariffs.models import Tariff
 from app.modules.tariffs.repository import TariffRepository
 from app.modules.telemetry.models import LoadProfile, TelemetryReading
 from app.modules.telemetry.repository import TelemetryRepository
-from app.modules.users.enums import SubscriptionTier, UserStatus
+from app.modules.users.enums import (
+    MeasurementSystem,
+    SubscriptionTier,
+    UserRole,
+    UserStatus,
+)
 from app.modules.users.models import User
 
 BACKUP_SNAPSHOT_FORMAT = "energymon_logical_snapshot_v2"
@@ -141,7 +146,7 @@ class AdminService:
         filename = f"energymon_backup_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.dump.json"
         file_path = backup_dir / filename
 
-        # Збираємо повні дані основних таблиць системи без ліміту рядків та без відкритих хешів паролів
+        # Збираємо повні дані основних таблиць системи для можливості відновлення навіть із порожньої БД
         users = (await self.session.execute(select(User))).scalars().all()
         tariffs = (await self.session.execute(select(Tariff))).scalars().all()
         lines = (await self.session.execute(select(PowerLine))).scalars().all()
@@ -156,13 +161,9 @@ class AdminService:
         )
 
         tables_payload: dict[str, list[dict[str, Any]]] = {
-            "users": [
-                self._serialize_row(u, exclude={"hashed_password"}) for u in users
-            ],
+            "users": [self._serialize_row(u) for u in users],
             "tariffs": [self._serialize_row(t) for t in tariffs],
-            "power_lines": [
-                self._serialize_row(ln, exclude={"device_token_hash"}) for ln in lines
-            ],
+            "power_lines": [self._serialize_row(ln) for ln in lines],
             "budgets": [self._serialize_row(b) for b in budgets],
             "telemetry_readings": [self._serialize_row(r) for r in readings],
             "anomaly_events": [self._serialize_row(a) for a in anomalies],
@@ -289,6 +290,7 @@ class AdminService:
         row_counts: dict[str, int] = payload["row_counts"]
         tables: dict[str, list[dict[str, Any]]] = payload["tables"]
         restored: dict[str, int] = {
+            "users": 0,
             "tariffs": 0,
             "power_lines": 0,
             "budgets": 0,
@@ -299,6 +301,55 @@ class AdminService:
         }
 
         if not dry_run:
+            # 0. Користувачі (дозволяє повне відновлення навіть із порожньої БД)
+            for item in tables.get("users", []):
+                user_id = uuid.UUID(item["id"])
+                existing_u = await self.session.get(User, user_id)
+                user_status = UserStatus(item.get("status", UserStatus.ACTIVE.value))
+                user_role = UserRole(item.get("role", UserRole.USER.value))
+                user_tier = SubscriptionTier(
+                    item.get("subscription_tier", SubscriptionTier.FREE.value)
+                )
+                user_ms = MeasurementSystem(
+                    item.get("measurement_system", MeasurementSystem.METRIC.value)
+                )
+                if existing_u is None:
+                    self.session.add(
+                        User(
+                            id=user_id,
+                            email=str(item["email"]),
+                            hashed_password=item.get("hashed_password"),
+                            first_name=item.get("first_name"),
+                            last_name=item.get("last_name"),
+                            status=user_status,
+                            role=user_role,
+                            subscription_tier=user_tier,
+                            locale=str(item.get("locale", "uk")),
+                            timezone=str(item.get("timezone", "Europe/Kyiv")),
+                            measurement_system=user_ms,
+                            is_verified=bool(item.get("is_verified", False)),
+                            is_superuser=bool(item.get("is_superuser", False)),
+                            is_deleted=bool(item.get("is_deleted", False)),
+                        )
+                    )
+                else:
+                    existing_u.email = str(item["email"])
+                    if "hashed_password" in item:
+                        existing_u.hashed_password = item.get("hashed_password")
+                    existing_u.first_name = item.get("first_name")
+                    existing_u.last_name = item.get("last_name")
+                    existing_u.status = user_status
+                    existing_u.role = user_role
+                    existing_u.subscription_tier = user_tier
+                    existing_u.locale = str(item.get("locale", "uk"))
+                    existing_u.timezone = str(item.get("timezone", "Europe/Kyiv"))
+                    existing_u.measurement_system = user_ms
+                    existing_u.is_verified = bool(item.get("is_verified", False))
+                    existing_u.is_superuser = bool(item.get("is_superuser", False))
+                    existing_u.is_deleted = bool(item.get("is_deleted", False))
+                restored["users"] += 1
+            await self.session.flush()
+
             # 1. Тарифи (вставка видалених або оновлення змінених полів)
             for item in tables.get("tariffs", []):
                 tariff_id = uuid.UUID(item["id"])
@@ -324,7 +375,7 @@ class AdminService:
                     await self.tariff_repo.update(existing_t, **tariff_fields)
                 restored["tariffs"] += 1
 
-            # 2. Лінії живлення (зберігаючи існуючий хеш токена ESP32 або генеруючи відновлений)
+            # 2. Лінії живлення (відновлення з оригінальним SHA-256 хешем токена ESP32)
             for item in tables.get("power_lines", []):
                 line_id = uuid.UUID(item["id"])
                 user_id = uuid.UUID(item["user_id"])
@@ -351,11 +402,16 @@ class AdminService:
                         else None
                     ),
                 }
+                backup_token_hash = item.get("device_token_hash")
                 existing_ln = await self.line_repo.get_by_id(line_id)
                 if existing_ln is None:
-                    restored_hash = hashlib.sha256(
-                        f"restored:{line_id}:{item['device_uid']}".encode()
-                    ).hexdigest()
+                    restored_hash = (
+                        str(backup_token_hash)
+                        if backup_token_hash
+                        else hashlib.sha256(
+                            f"restored:{line_id}:{item['device_uid']}".encode()
+                        ).hexdigest()
+                    )
                     await self.line_repo.create(
                         id=line_id,
                         user_id=user_id,
@@ -363,6 +419,8 @@ class AdminService:
                         **line_fields,
                     )
                 else:
+                    if backup_token_hash:
+                        line_fields["device_token_hash"] = str(backup_token_hash)
                     await self.line_repo.update(
                         existing_ln, exclude_none=False, **line_fields
                     )
@@ -400,54 +458,84 @@ class AdminService:
                     await self.budget_repo.update(existing_b, **budget_fields)
                 restored["budgets"] += 1
 
-            # 4. Часові ряди телеметрії
+            # 4. Часові ряди телеметрії (повний upsert усіх полів)
             for item in tables.get("telemetry_readings", []):
                 reading_id = uuid.UUID(item["id"])
                 line_id = uuid.UUID(item["power_line_id"])
                 if await self.line_repo.get_by_id(line_id) is None:
                     continue
                 existing_r = await self.session.get(TelemetryReading, reading_id)
+                recorded_at = datetime.fromisoformat(item["recorded_at"])
+                voltage_rms = Decimal(str(item["voltage_rms"]))
+                current_rms = Decimal(str(item["current_rms"]))
+                active_power = Decimal(str(item["active_power"]))
+                power_factor = Decimal(str(item["power_factor"]))
+                energy_delta_kwh = Decimal(str(item["energy_delta_kwh"]))
+                tariff_zone = str(item["tariff_zone"])
+                cost_delta = Decimal(str(item["cost_delta"]))
+                is_buffered = bool(item.get("is_buffered", False))
+                is_interpolated = bool(item.get("is_interpolated", False))
                 if existing_r is None:
                     self.session.add(
                         TelemetryReading(
                             id=reading_id,
                             power_line_id=line_id,
-                            recorded_at=datetime.fromisoformat(item["recorded_at"]),
-                            voltage_rms=Decimal(str(item["voltage_rms"])),
-                            current_rms=Decimal(str(item["current_rms"])),
-                            active_power=Decimal(str(item["active_power"])),
-                            power_factor=Decimal(str(item["power_factor"])),
-                            energy_delta_kwh=Decimal(str(item["energy_delta_kwh"])),
-                            tariff_zone=str(item["tariff_zone"]),
-                            cost_delta=Decimal(str(item["cost_delta"])),
-                            is_buffered=bool(item.get("is_buffered", False)),
-                            is_interpolated=bool(item.get("is_interpolated", False)),
+                            recorded_at=recorded_at,
+                            voltage_rms=voltage_rms,
+                            current_rms=current_rms,
+                            active_power=active_power,
+                            power_factor=power_factor,
+                            energy_delta_kwh=energy_delta_kwh,
+                            tariff_zone=tariff_zone,
+                            cost_delta=cost_delta,
+                            is_buffered=is_buffered,
+                            is_interpolated=is_interpolated,
                         )
                     )
-                    restored["telemetry_readings"] += 1
+                else:
+                    existing_r.power_line_id = line_id
+                    existing_r.recorded_at = recorded_at
+                    existing_r.voltage_rms = voltage_rms
+                    existing_r.current_rms = current_rms
+                    existing_r.active_power = active_power
+                    existing_r.power_factor = power_factor
+                    existing_r.energy_delta_kwh = energy_delta_kwh
+                    existing_r.tariff_zone = tariff_zone
+                    existing_r.cost_delta = cost_delta
+                    existing_r.is_buffered = is_buffered
+                    existing_r.is_interpolated = is_interpolated
+                restored["telemetry_readings"] += 1
 
-            # 5. Аномальні події
+            # 5. Аномальні події (повний upsert усіх полів)
             for item in tables.get("anomaly_events", []):
                 anom_id = uuid.UUID(item["id"])
                 line_id = uuid.UUID(item["power_line_id"])
                 if await self.line_repo.get_by_id(line_id) is None:
                     continue
                 existing_a = await self.session.get(AnomalyEvent, anom_id)
+                detected_at = datetime.fromisoformat(item["detected_at"])
+                delta_w = Decimal(str(item["delta_power_watts"]))
+                peak_w = Decimal(str(item["peak_power_watts"]))
                 if existing_a is None:
                     self.session.add(
                         AnomalyEvent(
                             id=anom_id,
                             power_line_id=line_id,
-                            detected_at=datetime.fromisoformat(item["detected_at"]),
+                            detected_at=detected_at,
                             anomaly_type=item["anomaly_type"],
-                            delta_power_watts=Decimal(str(item["delta_power_watts"])),
-                            peak_power_watts=Decimal(str(item["peak_power_watts"])),
+                            delta_power_watts=delta_w,
+                            peak_power_watts=peak_w,
                             user_appliance_label=item.get("user_appliance_label"),
                             llm_explanation=item.get("llm_explanation"),
                             is_acknowledged=bool(item.get("is_acknowledged", False)),
                         )
                     )
                 else:
+                    existing_a.power_line_id = line_id
+                    existing_a.detected_at = detected_at
+                    existing_a.anomaly_type = item["anomaly_type"]
+                    existing_a.delta_power_watts = delta_w
+                    existing_a.peak_power_watts = peak_w
                     existing_a.user_appliance_label = item.get("user_appliance_label")
                     existing_a.llm_explanation = item.get("llm_explanation")
                     existing_a.is_acknowledged = bool(
@@ -455,7 +543,7 @@ class AdminService:
                     )
                 restored["anomaly_events"] += 1
 
-            # 6. Профілі навантаження
+            # 6. Профілі навантаження (повний upsert усіх полів)
             for item in tables.get("load_profiles", []):
                 profile_id = uuid.UUID(item["id"])
                 line_id = uuid.UUID(item["power_line_id"])
@@ -473,41 +561,50 @@ class AdminService:
                         )
                     )
                 else:
+                    existing_p.power_line_id = line_id
                     existing_p.name = str(item["name"])
                     existing_p.description = item.get("description")
                     existing_p.readings_payload = item.get("readings_payload", [])
                 restored["load_profiles"] += 1
 
-            # 7. Сповіщення
+            # 7. Сповіщення (повний upsert усіх полів)
             for item in tables.get("notifications", []):
                 notif_id = uuid.UUID(item["id"])
                 user_id = uuid.UUID(item["user_id"])
                 if await self.session.get(User, user_id) is None:
                     continue
                 existing_n = await self.session.get(Notification, notif_id)
+                notif_line_id = (
+                    uuid.UUID(item["power_line_id"])
+                    if item.get("power_line_id")
+                    else None
+                )
+                sent_at = (
+                    datetime.fromisoformat(item["sent_at"])
+                    if item.get("sent_at")
+                    else None
+                )
                 if existing_n is None:
                     self.session.add(
                         Notification(
                             id=notif_id,
                             user_id=user_id,
-                            power_line_id=(
-                                uuid.UUID(item["power_line_id"])
-                                if item.get("power_line_id")
-                                else None
-                            ),
+                            power_line_id=notif_line_id,
                             notification_type=item["notification_type"],
                             title=str(item["title"]),
                             body=str(item["body"]),
                             is_read=bool(item.get("is_read", False)),
-                            sent_at=(
-                                datetime.fromisoformat(item["sent_at"])
-                                if item.get("sent_at")
-                                else None
-                            ),
+                            sent_at=sent_at,
                         )
                     )
                 else:
+                    existing_n.user_id = user_id
+                    existing_n.power_line_id = notif_line_id
+                    existing_n.notification_type = item["notification_type"]
+                    existing_n.title = str(item["title"])
+                    existing_n.body = str(item["body"])
                     existing_n.is_read = bool(item.get("is_read", False))
+                    existing_n.sent_at = sent_at
                 restored["notifications"] += 1
 
             await self.session.flush()

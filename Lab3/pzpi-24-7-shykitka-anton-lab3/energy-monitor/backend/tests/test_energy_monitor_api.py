@@ -444,7 +444,7 @@ async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
     assert verify_resp.status_code == 200
     assert verify_resp.json()["status"] == "VERIFIED"
 
-    # Псуємо назву тарифу та видаляємо бюджет, щоб перевірити реальне відновлення
+    # Псуємо назву тарифу, видаляємо бюджет та лінію живлення (каскадно з телеметрією)
     patch_t = await async_client.patch(
         f"/api/v1/tariffs/{tariff_id}",
         headers=headers,
@@ -453,6 +453,8 @@ async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
     assert patch_t.status_code == 200
     del_b = await async_client.delete(f"/api/v1/budgets/{budget_id}", headers=headers)
     assert del_b.status_code == 204
+    del_ln = await async_client.delete(f"/api/v1/lines/{line_id}", headers=headers)
+    assert del_ln.status_code == 204
 
     restore_resp = await async_client.post(
         f"/api/v1/admin/backups/{backup_id}/restore",
@@ -460,8 +462,12 @@ async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
         json={"dry_run": False},
     )
     assert restore_resp.status_code == 200
-    assert restore_resp.json()["restored_records"]["tariffs"] >= 1
-    assert restore_resp.json()["restored_records"]["budgets"] >= 1
+    restored_counts = restore_resp.json()["restored_records"]
+    assert restored_counts["users"] >= 1
+    assert restored_counts["tariffs"] >= 1
+    assert restored_counts["power_lines"] >= 1
+    assert restored_counts["budgets"] >= 1
+    assert restored_counts["telemetry_readings"] >= 720
 
     # Перевіряємо, що тариф повернув оригінальну назву, а видалений бюджет відновлено
     t_restored = await async_client.get(f"/api/v1/tariffs/{tariff_id}", headers=headers)
@@ -471,3 +477,64 @@ async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
     b_restored = await async_client.get(f"/api/v1/budgets/{budget_id}", headers=headers)
     assert b_restored.status_code == 200
     assert Decimal(b_restored.json()["accumulated_cost"]) == Decimal("2.16")
+
+    # Старий X-Device-Token ESP32 продовжує працювати після відновлення видаленої лінії
+    after_restore_ts = (base_ts + timedelta(seconds=721 * 5)).isoformat()
+    ingest_after_restore = await async_client.post(
+        "/api/v1/telemetry/ingest",
+        headers={"X-Device-Token": device_token},
+        json={
+            "samples": [
+                {
+                    "recorded_at": after_restore_ts,
+                    "voltage_rms": "220.00",
+                    "current_rms": "2.273",
+                    "active_power": "500.00",
+                    "power_factor": "1.000",
+                }
+            ]
+        },
+    )
+    assert ingest_after_restore.status_code == 201
+
+    # Перевипуск токена пристрою (переприв'язка ESP32) анулює старий і активує новий
+    regen_resp = await async_client.post(
+        f"/api/v1/lines/{line_id}/regenerate-token", headers=headers
+    )
+    assert regen_resp.status_code == 200
+    new_device_token = regen_resp.json()["device_api_token"]
+    assert new_device_token != device_token
+
+    old_tok_resp = await async_client.post(
+        "/api/v1/telemetry/ingest",
+        headers={"X-Device-Token": device_token},
+        json={
+            "samples": [
+                {
+                    "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
+                    "voltage_rms": "220.00",
+                    "current_rms": "2.273",
+                    "active_power": "500.00",
+                    "power_factor": "1.000",
+                }
+            ]
+        },
+    )
+    assert old_tok_resp.status_code == 401
+
+    new_tok_resp = await async_client.post(
+        "/api/v1/telemetry/ingest",
+        headers={"X-Device-Token": new_device_token},
+        json={
+            "samples": [
+                {
+                    "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
+                    "voltage_rms": "220.00",
+                    "current_rms": "2.273",
+                    "active_power": "500.00",
+                    "power_factor": "1.000",
+                }
+            ]
+        },
+    )
+    assert new_tok_resp.status_code == 201
