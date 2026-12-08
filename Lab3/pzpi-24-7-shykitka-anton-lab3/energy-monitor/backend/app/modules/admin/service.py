@@ -213,31 +213,29 @@ class AdminService:
         """Повертає список створених резервних копій."""
         return await self.backup_repo.get_recent(skip=skip, limit=limit)
 
-    async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
-        """Читає файл резервної копії, звіряє SHA-256 та структурну цілісність таблиць."""
-        file_path = Path(settings.BACKUP_DIR) / backup.filename
+    @staticmethod
+    def parse_and_validate_backup_file(
+        file_path: Path, expected_sha256: str | None = None
+    ) -> tuple[dict[str, Any], str]:
+        """Читає JSON-файл резервної копії з диска, звіряє SHA-256 (якщо передано) та структуру таблиць."""
         if not file_path.exists():
-            await self.backup_repo.update(backup, status="FAILED")
             raise BadRequestException(
-                f"Backup file '{backup.filename}' is missing on disk"
+                f"Backup file '{file_path.name}' is missing on disk"
             )
 
         raw_bytes = file_path.read_bytes()
         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
-        if actual_hash != backup.checksum_sha256:
-            await self.backup_repo.update(backup, status="FAILED")
+        if expected_sha256 is not None and actual_hash != expected_sha256:
             raise BadRequestException("Backup integrity check failed: SHA-256 mismatch")
 
         try:
             payload = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            await self.backup_repo.update(backup, status="FAILED")
             raise BadRequestException(f"Corrupted backup JSON payload: {exc}") from exc
 
         tables = payload.get("tables")
         row_counts = payload.get("row_counts")
         if not isinstance(tables, dict) or not isinstance(row_counts, dict):
-            await self.backup_repo.update(backup, status="FAILED")
             raise BadRequestException(
                 "Backup snapshot is missing required table blocks"
             )
@@ -245,11 +243,22 @@ class AdminService:
         for table_name, expected_count in row_counts.items():
             actual_rows = tables.get(table_name)
             if not isinstance(actual_rows, list) or len(actual_rows) != expected_count:
-                await self.backup_repo.update(backup, status="FAILED")
                 raise BadRequestException(
                     f"Backup row count mismatch for table '{table_name}'"
                 )
 
+        return payload, actual_hash
+
+    async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
+        """Читає файл резервної копії, звіряє SHA-256 та структурну цілісність таблиць."""
+        file_path = Path(settings.BACKUP_DIR) / backup.filename
+        try:
+            payload, _ = self.parse_and_validate_backup_file(
+                file_path, expected_sha256=backup.checksum_sha256
+            )
+        except BadRequestException:
+            await self.backup_repo.update(backup, status="FAILED")
+            raise
         return payload
 
     async def verify_backup_integrity(
@@ -278,16 +287,10 @@ class AdminService:
         )
         return updated
 
-    async def restore_backup(
-        self, backup_id: uuid.UUID, admin_user_id: uuid.UUID, dry_run: bool = True
-    ) -> BackupRestoreResponse:
-        """Перевіряє або виконує повне транзакційне відновлення (upsert) усіх таблиць із резервної копії."""
-        backup = await self.backup_repo.get_by_id(backup_id)
-        if not backup:
-            raise NotFoundException("Backup record not found")
-
-        payload = await self._load_and_validate_backup(backup)
-        row_counts: dict[str, int] = payload["row_counts"]
+    async def restore_from_payload(
+        self, payload: dict[str, Any], dry_run: bool = False
+    ) -> dict[str, int]:
+        """Виконує повний транзакційний upsert усіх 8 таблиць із валідованого знімка (працює і на порожній БД)."""
         tables: dict[str, list[dict[str, Any]]] = payload["tables"]
         restored: dict[str, int] = {
             "users": 0,
@@ -608,6 +611,39 @@ class AdminService:
                 restored["notifications"] += 1
 
             await self.session.flush()
+
+        return restored
+
+    async def restore_from_file(
+        self,
+        file_path: Path,
+        expected_sha256: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Початкове відновлення БД напряму з JSON-файлу бекапу (без запису SystemBackup і без авторизації)."""
+        payload, actual_hash = self.parse_and_validate_backup_file(
+            file_path, expected_sha256=expected_sha256
+        )
+        restored = await self.restore_from_payload(payload, dry_run=dry_run)
+        return {
+            "filename": file_path.name,
+            "checksum_sha256": actual_hash,
+            "dry_run": dry_run,
+            "table_row_counts": payload["row_counts"],
+            "restored_records": restored,
+        }
+
+    async def restore_backup(
+        self, backup_id: uuid.UUID, admin_user_id: uuid.UUID, dry_run: bool = True
+    ) -> BackupRestoreResponse:
+        """Перевіряє або виконує повне транзакційне відновлення (upsert) усіх таблиць із резервної копії."""
+        backup = await self.backup_repo.get_by_id(backup_id)
+        if not backup:
+            raise NotFoundException("Backup record not found")
+
+        payload = await self._load_and_validate_backup(backup)
+        row_counts: dict[str, int] = payload["row_counts"]
+        restored = await self.restore_from_payload(payload, dry_run=dry_run)
 
         now = datetime.now(UTC)
         await self.record_audit(

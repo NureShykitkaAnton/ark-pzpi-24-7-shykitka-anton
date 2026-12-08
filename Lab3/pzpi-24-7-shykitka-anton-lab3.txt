@@ -98,7 +98,7 @@
 У сервісі AnomalyService (backend/app/modules/anomalies/service.py, див. Додаток А, лістинг А.4) реалізовано підключення до зовнішнього API великої мовної моделі Google Gemini через асинхронний клієнт httpx із обмеженням часу очікування та обробкою помилок (try-except). Відповідно до вимог BR-4 та LE-2 документа Vision & Scope, до LLM передаються виключно попередньо агреговані статистичні метрики (без сирих часових рядів), пояснення окремих аномалій (/explain) кешуються в полі anomaly_events.llm_explanation, кожна відповідь містить аналітичне застереження щодо ймовірнісного характеру гіпотез, а за відсутності API-ключа або недоступності зовнішнього сервісу активується резервний локальний евристичний генератор. Для маршруту POST /api/v1/anomalies/consumption-insight текстовий аналіз динаміки витрат за період формується динамічно за SQL-метриками періоду.
 2.2 Розробка функцій адміністрування серверної частини системи
 Модуль системного адміністрування (backend/app/modules/admin/service.py та router.py, див. Додаток Б, лістинги Б.1–Б.2) забезпечує повний набір вбудованих засобів керування даними, безпекою, резервним копіюванням і відповідністю вимогам GDPR:
-1) Резервне копіювання, верифікація та відновлення бази даних: метод create_backup (POST /api/v1/admin/backups) виконує серіалізацію даних усіх восьми основних таблиць (users, tariffs, power_lines із SHA-256 хешами токенів пристроїв, budgets, telemetry_readings, anomaly_events, load_profiles, notifications) у структурований файл знімка із підрахунком кількості рядків по кожній таблиці (row_counts) та обчисленням криптографічної контрольної суми SHA-256. Метод verify_backup_integrity (POST /api/v1/admin/backups/{backup_id}/verify) перевіряє фізичну наявність файлу, збіг SHA-256, валідність JSON та відповідність кількості записів у кожній таблиці, переводячи запис у статус VERIFIED. Метод restore_backup (POST /api/v1/admin/backups/{backup_id}/restore) підтримує режим попередньої перевірки (dry_run=True) та повне транзакційне відновлення (upsert усіх полів для всіх восьми таблиць у порядку зовнішніх ключів, починаючи з users), що дозволяє відновити систему навіть із порожньої БД після повторного розгортання та відкотити вручну пошкоджені записи телеметрії, аномалій і сповіщень. Оскільки у знімку зберігається SHA-256 хеш токена лінії (device_token_hash), існуючі пристрої ESP32 продовжують працювати після відновлення лінії; у разі потреби переприв'язки пристрою передбачено окремий маршрут перевипуску токена POST /api/v1/lines/{line_id}/regenerate-token;
+1) Резервне копіювання, верифікація та відновлення бази даних: метод create_backup (POST /api/v1/admin/backups) виконує серіалізацію даних усіх восьми основних таблиць (users, tariffs, power_lines із SHA-256 хешами токенів пристроїв, budgets, telemetry_readings, anomaly_events, load_profiles, notifications) у структурований файл знімка із підрахунком кількості рядків по кожній таблиці (row_counts) та обчисленням криптографічної контрольної суми SHA-256. Метод verify_backup_integrity (POST /api/v1/admin/backups/{backup_id}/verify) перевіряє фізичну наявність файлу, збіг SHA-256, валідність JSON та відповідність кількості записів у кожній таблиці, переводячи запис у статус VERIFIED. Метод restore_backup (POST /api/v1/admin/backups/{backup_id}/restore) підтримує режим попередньої перевірки (dry_run=True) та повне транзакційне відновлення (upsert усіх полів для всіх восьми таблиць у порядку зовнішніх ключів, починаючи з users), що дозволяє відновити систему навіть із порожньої БД після повторного розгортання та відкотити вручну пошкоджені записи телеметрії, аномалій і сповіщень. Оскільки у знімку зберігається SHA-256 хеш токена лінії (device_token_hash), існуючі пристрої ESP32 продовжують працювати після відновлення лінії; у разі потреби переприв'язки пристрою передбачено окремий маршрут перевипуску токена POST /api/v1/lines/{line_id}/regenerate-token. Для сценарію початкового відновлення повністю порожньої БД (коли в БД ще немає ні адміністратора, ні запису SystemBackup) додатково реалізовано автономну CLI-команду python -m app.cli.restore_backup --file <path> [--sha256 <hex>] [--dry-run] (див. Додаток Б, лістинг Б.3);
 2) Експорт, імпорт, CSV-звітність та GDPR: методи export_user_data та import_user_data забезпечують перенесення тарифних планів і місячних бюджетів із обов'язковою перевіркою канонічної контрольної суми SHA-256. Метод export_consumption_csv (GET /api/v1/admin/reports/csv) генерує фінансово-енергетичний звіт у форматі CSV (UTF-8 з BOM для коректного відображення кирилиці) з конвертацією дат у локальний час і величин у систему мір користувача. Метод export_gdpr_personal_data (GET /api/v1/admin/gdpr/export) реалізує право на переносимість персональних даних відповідно до статті 20 регламенту GDPR;
 3) Управління користувачами, аудит, системна статистика та TLS-сертифікати: адміністративні зміни статусу, ролі або рівня підписки (PATCH /api/v1/users/{user_id}/status) автоматично фіксуються в журналі audit_logs, який підтримує фільтрацію за action, entity_type та user_id. Маршрут GET /api/v1/admin/stats повертає агреговану системну статистику БД, а маршрути GET /api/v1/admin/certificates та POST /api/v1/admin/certificates/self-signed реалізують інспекцію дійсності й генерацію локальних сертифікатів X.509 за допомогою бібліотеки cryptography.
 Перелік нових та розширених маршрутів REST API, реалізованих у межах лабораторної роботи № 3, систематизовано в таблиці 2.1, а фрагмент перевірки цілісності резервної копії наведено в лістингу 2.2.
@@ -119,43 +119,43 @@ GET | /api/v1/admin/gdpr/export | Повне вивантаження персо
 
 Лістинг 2.2 – Фрагмент перевірки цілісності резервної копії БД (backend/app/modules/admin/service.py, рядки 215–252)
 215 
-216     async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
-217         """Читає файл резервної копії, звіряє SHA-256 та структурну цілісність таблиць."""
-218         file_path = Path(settings.BACKUP_DIR) / backup.filename
-219         if not file_path.exists():
-220             await self.backup_repo.update(backup, status="FAILED")
-221             raise BadRequestException(
-222                 f"Backup file '{backup.filename}' is missing on disk"
-223             )
-224 
-225         raw_bytes = file_path.read_bytes()
-226         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
-227         if actual_hash != backup.checksum_sha256:
-228             await self.backup_repo.update(backup, status="FAILED")
+216     @staticmethod
+217     def parse_and_validate_backup_file(
+218         file_path: Path, expected_sha256: str | None = None
+219     ) -> tuple[dict[str, Any], str]:
+220         """Читає JSON-файл резервної копії з диска, звіряє SHA-256 (якщо передано) та структуру таблиць."""
+221         if not file_path.exists():
+222             raise BadRequestException(
+223                 f"Backup file '{file_path.name}' is missing on disk"
+224             )
+225 
+226         raw_bytes = file_path.read_bytes()
+227         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+228         if expected_sha256 is not None and actual_hash != expected_sha256:
 229             raise BadRequestException("Backup integrity check failed: SHA-256 mismatch")
 230 
 231         try:
 232             payload = json.loads(raw_bytes.decode("utf-8"))
 233         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-234             await self.backup_repo.update(backup, status="FAILED")
-235             raise BadRequestException(f"Corrupted backup JSON payload: {exc}") from exc
-236 
-237         tables = payload.get("tables")
-238         row_counts = payload.get("row_counts")
-239         if not isinstance(tables, dict) or not isinstance(row_counts, dict):
-240             await self.backup_repo.update(backup, status="FAILED")
-241             raise BadRequestException(
-242                 "Backup snapshot is missing required table blocks"
-243             )
-244 
-245         for table_name, expected_count in row_counts.items():
-246             actual_rows = tables.get(table_name)
-247             if not isinstance(actual_rows, list) or len(actual_rows) != expected_count:
-248                 await self.backup_repo.update(backup, status="FAILED")
-249                 raise BadRequestException(
-250                     f"Backup row count mismatch for table '{table_name}'"
-251                 )
-252 
+234             raise BadRequestException(f"Corrupted backup JSON payload: {exc}") from exc
+235 
+236         tables = payload.get("tables")
+237         row_counts = payload.get("row_counts")
+238         if not isinstance(tables, dict) or not isinstance(row_counts, dict):
+239             raise BadRequestException(
+240                 "Backup snapshot is missing required table blocks"
+241             )
+242 
+243         for table_name, expected_count in row_counts.items():
+244             actual_rows = tables.get(table_name)
+245             if not isinstance(actual_rows, list) or len(actual_rows) != expected_count:
+246                 raise BadRequestException(
+247                     f"Backup row count mismatch for table '{table_name}'"
+248                 )
+249 
+250         return payload, actual_hash
+251 
+252     async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
 2.3 Розробка UML-діаграм діяльності для серверної частини системи
 Для чіткого розмежування потоків обробки телеметрії та адміністративно-аналітичних сценаріїв розроблено дві окремі завершені UML-діаграми діяльності (Activity Diagrams), кожна з яких має чотири функціональні доріжки (swimlanes), власний початковий і кінцевий вузли.
 Перша діаграма (рисунок 2.1) формалізує конвеєр обробки пакетів телеметрії у методі TelemetryService.ingest_samples(). Доріжка API відповідає виключно за транспортний рівень HTTP, автентифікацію (SHA-256 токена пристрою або JWT) та валідацію Pydantic. У доріжці бізнес-логіки для кожного відліку послідовно виконуються контроль часових пропусків із інтерполяцією методом трапецій та явним вузлом злиття (merge) перед конвертацією UTC у часовий пояс користувача, обчислення тарифної зони, незалежна перевірка аномалій мережі (POWER_SPIKE, OVERLOAD, VOLTAGE_OUT_OF_RANGE) зі створенням локалізованих сповіщень, збереження відліку у telemetry_readings та оновлення місячного бюджету через SQL-агрегацію із перевіркою порогів 80 % та 100 %.
@@ -176,11 +176,11 @@ GET | /api/v1/admin/gdpr/export | Повне вивантаження персо
 Перевірку працездатності реалізованої бізнес-логіки та функцій адміністрування виконано у контейнеризованому середовищі Docker Compose із запущеною СУБД PostgreSQL 18 (контейнери energymon-db, energymon-traefik, energymon-pgweb та energymon-mailpit). Після застосування міграцій бази даних командою pnpm migrate (uv run alembic upgrade head) запущено повний набір автоматизованих тестів командою pnpm test:backend.
 Тестове покриття складається з двох рівнів перевірки (повний код наведено в Додатку В, лістинги В.1 та В.2):
 1) Модульні тести (backend/tests/test_business_logic.py, 7 тестів): перевіряють точність перетворення одиниць потужності та енергії між метричною та імперською системами мір (W <-> BTU/h, kWh <-> kBTU), визначення нічної тарифної зони 23:00-07:00 у часовому поясі Europe/Kyiv, локалізацію сповіщень і форматів дати (uk/en), детермінованість SHA-256 контрольної суми пакета експорту/імпорту, обов'язковість поля checksum_sha256 у схемі імпорту, точність накопичення витрат при навантаженні 500 Вт із кроком 5 с за годину (720 відліків = 2,16 грн без втрати точності на округленні), а також генерацію та інспекцію самопідписаного X.509 сертифіката;
-2) Наскрізні інтеграційні тести (backend/tests/test_energy_monitor_api.py, 3 тести): перевіряють з'єднання з PostgreSQL 18, реєстрацію користувача з Argon2id і JWT, створення двозонного тарифу, лінії ESP32 та бюджету, пакетний прийом телеметрії з інтерполяцією пропуску та виявленням стрибка потужності, автоматичну генерацію сповіщень, часову SQL-агрегацію (/aggregated), оптимізацію тарифу (/tariff-optimization), LLM-пояснення (/explain та /consumption-insight із застереженням LE-2), програвання профілів навантаження, експорт конфігурації (SHA-256), CSV-звіту та даних за ст. 20 GDPR, а також регресійний інтеграційний сценарій: прийом 720 відліків 500 Вт × 5 с із перевіркою накопиченої вартості 2,16 грн, відхилення імпорту з відсутнім або невалідним SHA-256 (HTTP 422 / 400) і повний цикл резервного копіювання, модифікації та відновлення БД.
-Усі 10 модульних та інтеграційних тестів успішно пройдено за 13,07 с (10 passed) на розгорнутій СУБД PostgreSQL 18. Додатково програмний код перевірено лінтером ruff check, автоформатуванням ruff format та статичним аналізатором типів ty check app. Зауважень до стилю оформлення коду або помилок типізації не виявлено, а оновлену специфікацію OpenAPI 3.1 експортовано у файл openapi.json.
+2) Наскрізні інтеграційні тести (backend/tests/test_energy_monitor_api.py, 5 тестів): перевіряють з'єднання з PostgreSQL 18, реєстрацію користувача з Argon2id і JWT, створення двозонного тарифу, лінії ESP32 та бюджету, пакетний прийом телеметрії з інтерполяцією пропуску та виявленням стрибка потужності, автоматичну генерацію сповіщень, часову SQL-агрегацію (/aggregated), оптимізацію тарифу (/tariff-optimization), LLM-пояснення (/explain та /consumption-insight із застереженням LE-2), програвання профілів навантаження, експорт конфігурації (SHA-256), CSV-звіту та даних за ст. 20 GDPR, точність 720 відліків 500 Вт × 5 с = 2,16 грн, відхилення імпорту з невалідним SHA-256 (HTTP 422 / 400), оновлення вручну змінених полів телеметрії, аномалій і сповіщень при restore, автономне CLI-відновлення фактично видаленого користувача напряму з JSON-файлу резервної копії, а також обробку 5050 записів телеметрії (>5000) у /summary, CSV та бекапі.
+Усі 12 модульних та інтеграційних тестів (7 модульних та 5 інтеграційних на СУБД PostgreSQL 18) розроблено з урахуванням крайових сценаріїв. Додатково програмний код перевірено лінтером ruff check, автоформатуванням ruff format та статичним аналізатором типів ty check app. Зауважень до стилю оформлення коду або помилок типізації не виявлено, а оновлену специфікацію OpenAPI 3.1 експортовано у файл openapi.json.
 3 ВИСНОВКИ
 У ході виконання лабораторної роботи № 3 було розроблено та програмно реалізовано бізнес-логіку та функції адміністрування серверної частини «Програмної системи для контролю енергоспоживання будинку» (EnergyMonitor) відповідно до вимог методичних вказівок та документа Vision & Scope.
-Реалізовано математичні методи обробки часових рядів (контроль пропусків методом трапецій, багатозонну тарифікацію з урахуванням часового поясу користувача, виявлення стрибків потужності, перевантажень, відхилень напруги та втрати зв'язку з датчиком, погодинну, добову й місячну агрегацію, моделювання економії двозонного тарифу), автоматичну генерацію локалізованих сповіщень (uk/en, Metric/Imperial), а також інтеграцію з LLM (Gemini API з кешуванням і резервним fallback). Розроблено засоби адміністрування: логічне резервне копіювання БД із SHA-256 верифікацією та відновленням, експорт та імпорт конфігурацій, формування CSV-звітів, GDPR-експорт, інспекцію й генерацію X.509 TLS-сертифікатів і фільтрований журнал аудиту. Побудовано деталізовані UML-діаграми діяльності та взаємодії (окремо для телеметрії та бізнес-логіки і для адміністративних функцій), а коректність роботи серверної частини підтверджено автоматизованими модульними та інтеграційними тестами pytest (10 тестів), лінтером ruff та статичним аналізатором типів ty.
+Реалізовано математичні методи обробки часових рядів (контроль пропусків методом трапецій, багатозонну тарифікацію з урахуванням часового поясу користувача, виявлення стрибків потужності, перевантажень, відхилень напруги та втрати зв'язку з датчиком, погодинну, добову й місячну агрегацію, моделювання економії двозонного тарифу), автоматичну генерацію локалізованих сповіщень (uk/en, Metric/Imperial), а також інтеграцію з LLM (Gemini API з кешуванням і резервним fallback). Розроблено засоби адміністрування: логічне резервне копіювання БД із SHA-256 верифікацією та відновленням, експорт та імпорт конфігурацій, формування CSV-звітів, GDPR-експорт, інспекцію й генерацію X.509 TLS-сертифікатів і фільтрований журнал аудиту. Побудовано деталізовані UML-діаграми діяльності та взаємодії (окремо для телеметрії та бізнес-логіки і для адміністративних функцій), а коректність роботи серверної частини підтверджено автоматизованими модульними та інтеграційними тестами pytest (12 тестів), лінтером ruff та статичним аналізатором типів ty.
 ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ
 1. Методичні вказівки до виконання лабораторних робіт з навчальної дисципліни «Аналіз та рефакторинг коду програмного забезпечення» для студентів усіх форм навчання спеціальності 121 – «Інженерія програмного забезпечення» / Упоряд.: В. О. Лещинський, І. О. Лещинська, І. П. Сокорчук. – Харків : ХНУРЕ, 2024. – 22 с.
 2. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. – Київ : ДП «УкрНДНЦ», 2016. – 26 с.
@@ -1784,903 +1784,939 @@ GET | /api/v1/admin/gdpr/export | Повне вивантаження персо
 213         """Повертає список створених резервних копій."""
 214         return await self.backup_repo.get_recent(skip=skip, limit=limit)
 215 
-216     async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
-217         """Читає файл резервної копії, звіряє SHA-256 та структурну цілісність таблиць."""
-218         file_path = Path(settings.BACKUP_DIR) / backup.filename
-219         if not file_path.exists():
-220             await self.backup_repo.update(backup, status="FAILED")
-221             raise BadRequestException(
-222                 f"Backup file '{backup.filename}' is missing on disk"
-223             )
-224 
-225         raw_bytes = file_path.read_bytes()
-226         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
-227         if actual_hash != backup.checksum_sha256:
-228             await self.backup_repo.update(backup, status="FAILED")
+216     @staticmethod
+217     def parse_and_validate_backup_file(
+218         file_path: Path, expected_sha256: str | None = None
+219     ) -> tuple[dict[str, Any], str]:
+220         """Читає JSON-файл резервної копії з диска, звіряє SHA-256 (якщо передано) та структуру таблиць."""
+221         if not file_path.exists():
+222             raise BadRequestException(
+223                 f"Backup file '{file_path.name}' is missing on disk"
+224             )
+225 
+226         raw_bytes = file_path.read_bytes()
+227         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+228         if expected_sha256 is not None and actual_hash != expected_sha256:
 229             raise BadRequestException("Backup integrity check failed: SHA-256 mismatch")
 230 
 231         try:
 232             payload = json.loads(raw_bytes.decode("utf-8"))
 233         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-234             await self.backup_repo.update(backup, status="FAILED")
-235             raise BadRequestException(f"Corrupted backup JSON payload: {exc}") from exc
-236 
-237         tables = payload.get("tables")
-238         row_counts = payload.get("row_counts")
-239         if not isinstance(tables, dict) or not isinstance(row_counts, dict):
-240             await self.backup_repo.update(backup, status="FAILED")
-241             raise BadRequestException(
-242                 "Backup snapshot is missing required table blocks"
-243             )
-244 
-245         for table_name, expected_count in row_counts.items():
-246             actual_rows = tables.get(table_name)
-247             if not isinstance(actual_rows, list) or len(actual_rows) != expected_count:
-248                 await self.backup_repo.update(backup, status="FAILED")
-249                 raise BadRequestException(
-250                     f"Backup row count mismatch for table '{table_name}'"
-251                 )
-252 
-253         return payload
-254 
-255     async def verify_backup_integrity(
-256         self, backup_id: uuid.UUID, admin_user_id: uuid.UUID
-257     ) -> SystemBackup:
-258         """Перевіряє цілісність файлу резервної копії за SHA-256 та структурою даних."""
-259         backup = await self.backup_repo.get_by_id(backup_id)
-260         if not backup:
-261             raise NotFoundException("Backup record not found")
-262 
-263         payload = await self._load_and_validate_backup(backup)
-264         now = datetime.now(UTC)
-265         updated = await self.backup_repo.update(
-266             backup, status="VERIFIED", verified_at=now
-267         )
-268         await self.record_audit(
-269             user_id=admin_user_id,
-270             action="VERIFY_BACKUP_RESTORE",
-271             entity_type="SystemBackup",
-272             entity_id=str(backup.id),
-273             details={
-274                 "status": "VERIFIED",
-275                 "verified_at": now.isoformat(),
-276                 "row_counts": payload.get("row_counts", {}),
-277             },
-278         )
-279         return updated
-280 
-281     async def restore_backup(
-282         self, backup_id: uuid.UUID, admin_user_id: uuid.UUID, dry_run: bool = True
-283     ) -> BackupRestoreResponse:
-284         """Перевіряє або виконує повне транзакційне відновлення (upsert) усіх таблиць із резервної копії."""
-285         backup = await self.backup_repo.get_by_id(backup_id)
-286         if not backup:
-287             raise NotFoundException("Backup record not found")
-288 
-289         payload = await self._load_and_validate_backup(backup)
-290         row_counts: dict[str, int] = payload["row_counts"]
-291         tables: dict[str, list[dict[str, Any]]] = payload["tables"]
-292         restored: dict[str, int] = {
-293             "users": 0,
-294             "tariffs": 0,
-295             "power_lines": 0,
-296             "budgets": 0,
-297             "telemetry_readings": 0,
-298             "anomaly_events": 0,
-299             "load_profiles": 0,
-300             "notifications": 0,
-301         }
-302 
-303         if not dry_run:
-304             # 0. Користувачі (дозволяє повне відновлення навіть із порожньої БД)
-305             for item in tables.get("users", []):
-306                 user_id = uuid.UUID(item["id"])
-307                 existing_u = await self.session.get(User, user_id)
-308                 user_status = UserStatus(item.get("status", UserStatus.ACTIVE.value))
-309                 user_role = UserRole(item.get("role", UserRole.USER.value))
-310                 user_tier = SubscriptionTier(
-311                     item.get("subscription_tier", SubscriptionTier.FREE.value)
-312                 )
-313                 user_ms = MeasurementSystem(
-314                     item.get("measurement_system", MeasurementSystem.METRIC.value)
+234             raise BadRequestException(f"Corrupted backup JSON payload: {exc}") from exc
+235 
+236         tables = payload.get("tables")
+237         row_counts = payload.get("row_counts")
+238         if not isinstance(tables, dict) or not isinstance(row_counts, dict):
+239             raise BadRequestException(
+240                 "Backup snapshot is missing required table blocks"
+241             )
+242 
+243         for table_name, expected_count in row_counts.items():
+244             actual_rows = tables.get(table_name)
+245             if not isinstance(actual_rows, list) or len(actual_rows) != expected_count:
+246                 raise BadRequestException(
+247                     f"Backup row count mismatch for table '{table_name}'"
+248                 )
+249 
+250         return payload, actual_hash
+251 
+252     async def _load_and_validate_backup(self, backup: SystemBackup) -> dict[str, Any]:
+253         """Читає файл резервної копії, звіряє SHA-256 та структурну цілісність таблиць."""
+254         file_path = Path(settings.BACKUP_DIR) / backup.filename
+255         try:
+256             payload, _ = self.parse_and_validate_backup_file(
+257                 file_path, expected_sha256=backup.checksum_sha256
+258             )
+259         except BadRequestException:
+260             await self.backup_repo.update(backup, status="FAILED")
+261             raise
+262         return payload
+263 
+264     async def verify_backup_integrity(
+265         self, backup_id: uuid.UUID, admin_user_id: uuid.UUID
+266     ) -> SystemBackup:
+267         """Перевіряє цілісність файлу резервної копії за SHA-256 та структурою даних."""
+268         backup = await self.backup_repo.get_by_id(backup_id)
+269         if not backup:
+270             raise NotFoundException("Backup record not found")
+271 
+272         payload = await self._load_and_validate_backup(backup)
+273         now = datetime.now(UTC)
+274         updated = await self.backup_repo.update(
+275             backup, status="VERIFIED", verified_at=now
+276         )
+277         await self.record_audit(
+278             user_id=admin_user_id,
+279             action="VERIFY_BACKUP_RESTORE",
+280             entity_type="SystemBackup",
+281             entity_id=str(backup.id),
+282             details={
+283                 "status": "VERIFIED",
+284                 "verified_at": now.isoformat(),
+285                 "row_counts": payload.get("row_counts", {}),
+286             },
+287         )
+288         return updated
+289 
+290     async def restore_from_payload(
+291         self, payload: dict[str, Any], dry_run: bool = False
+292     ) -> dict[str, int]:
+293         """Виконує повний транзакційний upsert усіх 8 таблиць із валідованого знімка (працює і на порожній БД)."""
+294         tables: dict[str, list[dict[str, Any]]] = payload["tables"]
+295         restored: dict[str, int] = {
+296             "users": 0,
+297             "tariffs": 0,
+298             "power_lines": 0,
+299             "budgets": 0,
+300             "telemetry_readings": 0,
+301             "anomaly_events": 0,
+302             "load_profiles": 0,
+303             "notifications": 0,
+304         }
+305 
+306         if not dry_run:
+307             # 0. Користувачі (дозволяє повне відновлення навіть із порожньої БД)
+308             for item in tables.get("users", []):
+309                 user_id = uuid.UUID(item["id"])
+310                 existing_u = await self.session.get(User, user_id)
+311                 user_status = UserStatus(item.get("status", UserStatus.ACTIVE.value))
+312                 user_role = UserRole(item.get("role", UserRole.USER.value))
+313                 user_tier = SubscriptionTier(
+314                     item.get("subscription_tier", SubscriptionTier.FREE.value)
 315                 )
-316                 if existing_u is None:
-317                     self.session.add(
-318                         User(
-319                             id=user_id,
-320                             email=str(item["email"]),
-321                             hashed_password=item.get("hashed_password"),
-322                             first_name=item.get("first_name"),
-323                             last_name=item.get("last_name"),
-324                             status=user_status,
-325                             role=user_role,
-326                             subscription_tier=user_tier,
-327                             locale=str(item.get("locale", "uk")),
-328                             timezone=str(item.get("timezone", "Europe/Kyiv")),
-329                             measurement_system=user_ms,
-330                             is_verified=bool(item.get("is_verified", False)),
-331                             is_superuser=bool(item.get("is_superuser", False)),
-332                             is_deleted=bool(item.get("is_deleted", False)),
-333                         )
-334                     )
-335                 else:
-336                     existing_u.email = str(item["email"])
-337                     if "hashed_password" in item:
-338                         existing_u.hashed_password = item.get("hashed_password")
-339                     existing_u.first_name = item.get("first_name")
-340                     existing_u.last_name = item.get("last_name")
-341                     existing_u.status = user_status
-342                     existing_u.role = user_role
-343                     existing_u.subscription_tier = user_tier
-344                     existing_u.locale = str(item.get("locale", "uk"))
-345                     existing_u.timezone = str(item.get("timezone", "Europe/Kyiv"))
-346                     existing_u.measurement_system = user_ms
-347                     existing_u.is_verified = bool(item.get("is_verified", False))
-348                     existing_u.is_superuser = bool(item.get("is_superuser", False))
-349                     existing_u.is_deleted = bool(item.get("is_deleted", False))
-350                 restored["users"] += 1
-351             await self.session.flush()
-352 
-353             # 1. Тарифи (вставка видалених або оновлення змінених полів)
-354             for item in tables.get("tariffs", []):
-355                 tariff_id = uuid.UUID(item["id"])
-356                 user_id = uuid.UUID(item["user_id"])
-357                 if await self.session.get(User, user_id) is None:
-358                     continue
-359                 tariff_fields: dict[str, Any] = {
-360                     "name": str(item["name"]),
-361                     "currency": str(item.get("currency", "UAH")),
-362                     "day_rate_per_kwh": Decimal(str(item["day_rate_per_kwh"])),
-363                     "night_multiplier": Decimal(str(item["night_multiplier"])),
-364                     "night_start_time": time.fromisoformat(item["night_start_time"]),
-365                     "night_end_time": time.fromisoformat(item["night_end_time"]),
-366                     "is_two_zone": bool(item.get("is_two_zone", True)),
-367                     "is_default": bool(item.get("is_default", False)),
-368                 }
-369                 existing_t = await self.tariff_repo.get_by_id(tariff_id)
-370                 if existing_t is None:
-371                     await self.tariff_repo.create(
-372                         id=tariff_id, user_id=user_id, **tariff_fields
-373                     )
-374                 else:
-375                     await self.tariff_repo.update(existing_t, **tariff_fields)
-376                 restored["tariffs"] += 1
-377 
-378             # 2. Лінії живлення (відновлення з оригінальним SHA-256 хешем токена ESP32)
-379             for item in tables.get("power_lines", []):
-380                 line_id = uuid.UUID(item["id"])
-381                 user_id = uuid.UUID(item["user_id"])
-382                 if await self.session.get(User, user_id) is None:
-383                     continue
-384                 tariff_id_val = (
-385                     uuid.UUID(item["tariff_id"]) if item.get("tariff_id") else None
-386                 )
-387                 line_fields: dict[str, Any] = {
-388                     "tariff_id": tariff_id_val,
-389                     "name": str(item["name"]),
-390                     "description": item.get("description"),
-391                     "device_uid": str(item["device_uid"]),
-392                     "nominal_voltage": Decimal(str(item["nominal_voltage"])),
-393                     "max_current_limit": Decimal(str(item["max_current_limit"])),
-394                     "spike_threshold_watts": Decimal(
-395                         str(item["spike_threshold_watts"])
-396                     ),
-397                     "sampling_interval_sec": int(item["sampling_interval_sec"]),
-398                     "is_active": bool(item.get("is_active", True)),
-399                     "last_seen_at": (
-400                         datetime.fromisoformat(item["last_seen_at"])
-401                         if item.get("last_seen_at")
-402                         else None
-403                     ),
-404                 }
-405                 backup_token_hash = item.get("device_token_hash")
-406                 existing_ln = await self.line_repo.get_by_id(line_id)
-407                 if existing_ln is None:
-408                     restored_hash = (
-409                         str(backup_token_hash)
-410                         if backup_token_hash
-411                         else hashlib.sha256(
-412                             f"restored:{line_id}:{item['device_uid']}".encode()
-413                         ).hexdigest()
-414                     )
-415                     await self.line_repo.create(
-416                         id=line_id,
-417                         user_id=user_id,
-418                         device_token_hash=restored_hash,
-419                         **line_fields,
-420                     )
-421                 else:
-422                     if backup_token_hash:
-423                         line_fields["device_token_hash"] = str(backup_token_hash)
-424                     await self.line_repo.update(
-425                         existing_ln, exclude_none=False, **line_fields
-426                     )
-427                 restored["power_lines"] += 1
-428 
-429             # 3. Місячні бюджети
-430             for item in tables.get("budgets", []):
-431                 budget_id = uuid.UUID(item["id"])
-432                 line_id = uuid.UUID(item["power_line_id"])
-433                 if await self.line_repo.get_by_id(line_id) is None:
-434                     continue
-435                 budget_fields: dict[str, Any] = {
-436                     "year": int(item["year"]),
-437                     "month": int(item["month"]),
-438                     "limit_amount": Decimal(str(item["limit_amount"])),
-439                     "warn_threshold_pct": Decimal(
-440                         str(item.get("warn_threshold_pct", "80.00"))
-441                     ),
-442                     "consumed_kwh": Decimal(str(item.get("consumed_kwh", "0.0000"))),
-443                     "accumulated_cost": Decimal(
-444                         str(item.get("accumulated_cost", "0.00"))
-445                     ),
-446                     "forecasted_cost": Decimal(
-447                         str(item.get("forecasted_cost", "0.00"))
+316                 user_ms = MeasurementSystem(
+317                     item.get("measurement_system", MeasurementSystem.METRIC.value)
+318                 )
+319                 if existing_u is None:
+320                     self.session.add(
+321                         User(
+322                             id=user_id,
+323                             email=str(item["email"]),
+324                             hashed_password=item.get("hashed_password"),
+325                             first_name=item.get("first_name"),
+326                             last_name=item.get("last_name"),
+327                             status=user_status,
+328                             role=user_role,
+329                             subscription_tier=user_tier,
+330                             locale=str(item.get("locale", "uk")),
+331                             timezone=str(item.get("timezone", "Europe/Kyiv")),
+332                             measurement_system=user_ms,
+333                             is_verified=bool(item.get("is_verified", False)),
+334                             is_superuser=bool(item.get("is_superuser", False)),
+335                             is_deleted=bool(item.get("is_deleted", False)),
+336                         )
+337                     )
+338                 else:
+339                     existing_u.email = str(item["email"])
+340                     if "hashed_password" in item:
+341                         existing_u.hashed_password = item.get("hashed_password")
+342                     existing_u.first_name = item.get("first_name")
+343                     existing_u.last_name = item.get("last_name")
+344                     existing_u.status = user_status
+345                     existing_u.role = user_role
+346                     existing_u.subscription_tier = user_tier
+347                     existing_u.locale = str(item.get("locale", "uk"))
+348                     existing_u.timezone = str(item.get("timezone", "Europe/Kyiv"))
+349                     existing_u.measurement_system = user_ms
+350                     existing_u.is_verified = bool(item.get("is_verified", False))
+351                     existing_u.is_superuser = bool(item.get("is_superuser", False))
+352                     existing_u.is_deleted = bool(item.get("is_deleted", False))
+353                 restored["users"] += 1
+354             await self.session.flush()
+355 
+356             # 1. Тарифи (вставка видалених або оновлення змінених полів)
+357             for item in tables.get("tariffs", []):
+358                 tariff_id = uuid.UUID(item["id"])
+359                 user_id = uuid.UUID(item["user_id"])
+360                 if await self.session.get(User, user_id) is None:
+361                     continue
+362                 tariff_fields: dict[str, Any] = {
+363                     "name": str(item["name"]),
+364                     "currency": str(item.get("currency", "UAH")),
+365                     "day_rate_per_kwh": Decimal(str(item["day_rate_per_kwh"])),
+366                     "night_multiplier": Decimal(str(item["night_multiplier"])),
+367                     "night_start_time": time.fromisoformat(item["night_start_time"]),
+368                     "night_end_time": time.fromisoformat(item["night_end_time"]),
+369                     "is_two_zone": bool(item.get("is_two_zone", True)),
+370                     "is_default": bool(item.get("is_default", False)),
+371                 }
+372                 existing_t = await self.tariff_repo.get_by_id(tariff_id)
+373                 if existing_t is None:
+374                     await self.tariff_repo.create(
+375                         id=tariff_id, user_id=user_id, **tariff_fields
+376                     )
+377                 else:
+378                     await self.tariff_repo.update(existing_t, **tariff_fields)
+379                 restored["tariffs"] += 1
+380 
+381             # 2. Лінії живлення (відновлення з оригінальним SHA-256 хешем токена ESP32)
+382             for item in tables.get("power_lines", []):
+383                 line_id = uuid.UUID(item["id"])
+384                 user_id = uuid.UUID(item["user_id"])
+385                 if await self.session.get(User, user_id) is None:
+386                     continue
+387                 tariff_id_val = (
+388                     uuid.UUID(item["tariff_id"]) if item.get("tariff_id") else None
+389                 )
+390                 line_fields: dict[str, Any] = {
+391                     "tariff_id": tariff_id_val,
+392                     "name": str(item["name"]),
+393                     "description": item.get("description"),
+394                     "device_uid": str(item["device_uid"]),
+395                     "nominal_voltage": Decimal(str(item["nominal_voltage"])),
+396                     "max_current_limit": Decimal(str(item["max_current_limit"])),
+397                     "spike_threshold_watts": Decimal(
+398                         str(item["spike_threshold_watts"])
+399                     ),
+400                     "sampling_interval_sec": int(item["sampling_interval_sec"]),
+401                     "is_active": bool(item.get("is_active", True)),
+402                     "last_seen_at": (
+403                         datetime.fromisoformat(item["last_seen_at"])
+404                         if item.get("last_seen_at")
+405                         else None
+406                     ),
+407                 }
+408                 backup_token_hash = item.get("device_token_hash")
+409                 existing_ln = await self.line_repo.get_by_id(line_id)
+410                 if existing_ln is None:
+411                     restored_hash = (
+412                         str(backup_token_hash)
+413                         if backup_token_hash
+414                         else hashlib.sha256(
+415                             f"restored:{line_id}:{item['device_uid']}".encode()
+416                         ).hexdigest()
+417                     )
+418                     await self.line_repo.create(
+419                         id=line_id,
+420                         user_id=user_id,
+421                         device_token_hash=restored_hash,
+422                         **line_fields,
+423                     )
+424                 else:
+425                     if backup_token_hash:
+426                         line_fields["device_token_hash"] = str(backup_token_hash)
+427                     await self.line_repo.update(
+428                         existing_ln, exclude_none=False, **line_fields
+429                     )
+430                 restored["power_lines"] += 1
+431 
+432             # 3. Місячні бюджети
+433             for item in tables.get("budgets", []):
+434                 budget_id = uuid.UUID(item["id"])
+435                 line_id = uuid.UUID(item["power_line_id"])
+436                 if await self.line_repo.get_by_id(line_id) is None:
+437                     continue
+438                 budget_fields: dict[str, Any] = {
+439                     "year": int(item["year"]),
+440                     "month": int(item["month"]),
+441                     "limit_amount": Decimal(str(item["limit_amount"])),
+442                     "warn_threshold_pct": Decimal(
+443                         str(item.get("warn_threshold_pct", "80.00"))
+444                     ),
+445                     "consumed_kwh": Decimal(str(item.get("consumed_kwh", "0.0000"))),
+446                     "accumulated_cost": Decimal(
+447                         str(item.get("accumulated_cost", "0.00"))
 448                     ),
-449                     "warn_notified": bool(item.get("warn_notified", False)),
-450                     "limit_notified": bool(item.get("limit_notified", False)),
-451                 }
-452                 existing_b = await self.budget_repo.get_by_id(budget_id)
-453                 if existing_b is None:
-454                     await self.budget_repo.create(
-455                         id=budget_id, power_line_id=line_id, **budget_fields
-456                     )
-457                 else:
-458                     await self.budget_repo.update(existing_b, **budget_fields)
-459                 restored["budgets"] += 1
-460 
-461             # 4. Часові ряди телеметрії (повний upsert усіх полів)
-462             for item in tables.get("telemetry_readings", []):
-463                 reading_id = uuid.UUID(item["id"])
-464                 line_id = uuid.UUID(item["power_line_id"])
-465                 if await self.line_repo.get_by_id(line_id) is None:
-466                     continue
-467                 existing_r = await self.session.get(TelemetryReading, reading_id)
-468                 recorded_at = datetime.fromisoformat(item["recorded_at"])
-469                 voltage_rms = Decimal(str(item["voltage_rms"]))
-470                 current_rms = Decimal(str(item["current_rms"]))
-471                 active_power = Decimal(str(item["active_power"]))
-472                 power_factor = Decimal(str(item["power_factor"]))
-473                 energy_delta_kwh = Decimal(str(item["energy_delta_kwh"]))
-474                 tariff_zone = str(item["tariff_zone"])
-475                 cost_delta = Decimal(str(item["cost_delta"]))
-476                 is_buffered = bool(item.get("is_buffered", False))
-477                 is_interpolated = bool(item.get("is_interpolated", False))
-478                 if existing_r is None:
-479                     self.session.add(
-480                         TelemetryReading(
-481                             id=reading_id,
-482                             power_line_id=line_id,
-483                             recorded_at=recorded_at,
-484                             voltage_rms=voltage_rms,
-485                             current_rms=current_rms,
-486                             active_power=active_power,
-487                             power_factor=power_factor,
-488                             energy_delta_kwh=energy_delta_kwh,
-489                             tariff_zone=tariff_zone,
-490                             cost_delta=cost_delta,
-491                             is_buffered=is_buffered,
-492                             is_interpolated=is_interpolated,
-493                         )
-494                     )
-495                 else:
-496                     existing_r.power_line_id = line_id
-497                     existing_r.recorded_at = recorded_at
-498                     existing_r.voltage_rms = voltage_rms
-499                     existing_r.current_rms = current_rms
-500                     existing_r.active_power = active_power
-501                     existing_r.power_factor = power_factor
-502                     existing_r.energy_delta_kwh = energy_delta_kwh
-503                     existing_r.tariff_zone = tariff_zone
-504                     existing_r.cost_delta = cost_delta
-505                     existing_r.is_buffered = is_buffered
-506                     existing_r.is_interpolated = is_interpolated
-507                 restored["telemetry_readings"] += 1
-508 
-509             # 5. Аномальні події (повний upsert усіх полів)
-510             for item in tables.get("anomaly_events", []):
-511                 anom_id = uuid.UUID(item["id"])
-512                 line_id = uuid.UUID(item["power_line_id"])
-513                 if await self.line_repo.get_by_id(line_id) is None:
-514                     continue
-515                 existing_a = await self.session.get(AnomalyEvent, anom_id)
-516                 detected_at = datetime.fromisoformat(item["detected_at"])
-517                 delta_w = Decimal(str(item["delta_power_watts"]))
-518                 peak_w = Decimal(str(item["peak_power_watts"]))
-519                 if existing_a is None:
-520                     self.session.add(
-521                         AnomalyEvent(
-522                             id=anom_id,
-523                             power_line_id=line_id,
-524                             detected_at=detected_at,
-525                             anomaly_type=item["anomaly_type"],
-526                             delta_power_watts=delta_w,
-527                             peak_power_watts=peak_w,
-528                             user_appliance_label=item.get("user_appliance_label"),
-529                             llm_explanation=item.get("llm_explanation"),
-530                             is_acknowledged=bool(item.get("is_acknowledged", False)),
-531                         )
-532                     )
-533                 else:
-534                     existing_a.power_line_id = line_id
-535                     existing_a.detected_at = detected_at
-536                     existing_a.anomaly_type = item["anomaly_type"]
-537                     existing_a.delta_power_watts = delta_w
-538                     existing_a.peak_power_watts = peak_w
-539                     existing_a.user_appliance_label = item.get("user_appliance_label")
-540                     existing_a.llm_explanation = item.get("llm_explanation")
-541                     existing_a.is_acknowledged = bool(
-542                         item.get("is_acknowledged", False)
-543                     )
-544                 restored["anomaly_events"] += 1
-545 
-546             # 6. Профілі навантаження (повний upsert усіх полів)
-547             for item in tables.get("load_profiles", []):
-548                 profile_id = uuid.UUID(item["id"])
-549                 line_id = uuid.UUID(item["power_line_id"])
-550                 if await self.line_repo.get_by_id(line_id) is None:
-551                     continue
-552                 existing_p = await self.session.get(LoadProfile, profile_id)
-553                 if existing_p is None:
-554                     self.session.add(
-555                         LoadProfile(
-556                             id=profile_id,
-557                             power_line_id=line_id,
-558                             name=str(item["name"]),
-559                             description=item.get("description"),
-560                             readings_payload=item.get("readings_payload", []),
-561                         )
-562                     )
-563                 else:
-564                     existing_p.power_line_id = line_id
-565                     existing_p.name = str(item["name"])
-566                     existing_p.description = item.get("description")
-567                     existing_p.readings_payload = item.get("readings_payload", [])
-568                 restored["load_profiles"] += 1
-569 
-570             # 7. Сповіщення (повний upsert усіх полів)
-571             for item in tables.get("notifications", []):
-572                 notif_id = uuid.UUID(item["id"])
-573                 user_id = uuid.UUID(item["user_id"])
-574                 if await self.session.get(User, user_id) is None:
-575                     continue
-576                 existing_n = await self.session.get(Notification, notif_id)
-577                 notif_line_id = (
-578                     uuid.UUID(item["power_line_id"])
-579                     if item.get("power_line_id")
-580                     else None
-581                 )
-582                 sent_at = (
-583                     datetime.fromisoformat(item["sent_at"])
-584                     if item.get("sent_at")
-585                     else None
-586                 )
-587                 if existing_n is None:
-588                     self.session.add(
-589                         Notification(
-590                             id=notif_id,
-591                             user_id=user_id,
-592                             power_line_id=notif_line_id,
-593                             notification_type=item["notification_type"],
-594                             title=str(item["title"]),
-595                             body=str(item["body"]),
-596                             is_read=bool(item.get("is_read", False)),
-597                             sent_at=sent_at,
-598                         )
-599                     )
-600                 else:
-601                     existing_n.user_id = user_id
-602                     existing_n.power_line_id = notif_line_id
-603                     existing_n.notification_type = item["notification_type"]
-604                     existing_n.title = str(item["title"])
-605                     existing_n.body = str(item["body"])
-606                     existing_n.is_read = bool(item.get("is_read", False))
-607                     existing_n.sent_at = sent_at
-608                 restored["notifications"] += 1
-609 
-610             await self.session.flush()
-611 
-612         now = datetime.now(UTC)
-613         await self.record_audit(
-614             user_id=admin_user_id,
-615             action="RESTORE_BACKUP_DRY_RUN" if dry_run else "RESTORE_BACKUP",
-616             entity_type="SystemBackup",
-617             entity_id=str(backup.id),
-618             details={"dry_run": dry_run, "restored_records": restored},
-619         )
-620         return BackupRestoreResponse(
-621             backup_id=backup.id,
-622             filename=backup.filename,
-623             dry_run=dry_run,
-624             checksum_verified=True,
-625             table_row_counts=row_counts,
-626             restored_records=restored,
-627             restored_at=now,
-628         )
-629 
-630     @staticmethod
-631     def compute_bundle_checksum(
-632         tariffs: list[dict[str, Any]],
-633         power_lines: list[dict[str, Any]],
-634         budgets: list[dict[str, Any]],
-635     ) -> str:
-636         """Обчислює канонічну SHA-256 контрольну суму для пакета експорту/імпорту."""
-637         canonical = json.dumps(
-638             {
-639                 "tariffs": tariffs,
-640                 "power_lines": power_lines,
-641                 "budgets": budgets,
-642             },
-643             sort_keys=True,
-644         ).encode("utf-8")
-645         return hashlib.sha256(canonical).hexdigest()
-646 
-647     async def export_user_data(self, user_id: uuid.UUID) -> SystemExportBundle:
-648         """Експортує конфігурації тарифів, ліній та бюджетів користувача з SHA-256 підписом."""
-649         tariffs = await self.tariff_repo.get_by_user(user_id)
-650         lines = await self.line_repo.get_by_user(user_id)
-651         budgets = await self.budget_repo.get_by_user(user_id)
-652 
-653         tariffs_data = [
-654             {
-655                 "name": t.name,
-656                 "currency": t.currency,
-657                 "day_rate_per_kwh": str(t.day_rate_per_kwh),
-658                 "night_multiplier": str(t.night_multiplier),
-659                 "is_two_zone": t.is_two_zone,
-660             }
-661             for t in tariffs
-662         ]
-663         lines_data = [
-664             {
-665                 "id": str(ln.id),
-666                 "name": ln.name,
-667                 "device_uid": ln.device_uid,
-668                 "nominal_voltage": str(ln.nominal_voltage),
-669                 "max_current_limit": str(ln.max_current_limit),
-670                 "spike_threshold_watts": str(ln.spike_threshold_watts),
-671             }
-672             for ln in lines
-673         ]
-674         budgets_data = [
-675             {
-676                 "power_line_id": str(b.power_line_id),
-677                 "year": b.year,
-678                 "month": b.month,
-679                 "limit_amount": str(b.limit_amount),
-680                 "consumed_kwh": str(b.consumed_kwh),
-681                 "accumulated_cost": str(b.accumulated_cost),
-682             }
-683             for b in budgets
-684         ]
-685 
-686         checksum = self.compute_bundle_checksum(tariffs_data, lines_data, budgets_data)
-687 
-688         await self.record_audit(
-689             user_id=user_id,
-690             action="EXPORT_DATA",
-691             entity_type="UserConfig",
-692             entity_id=str(user_id),
-693             details={"checksum_sha256": checksum},
-694         )
-695         return SystemExportBundle(
-696             exported_at=datetime.now(UTC),
-697             user_id=user_id,
-698             tariffs=tariffs_data,
-699             power_lines=lines_data,
-700             budgets=budgets_data,
-701             checksum_sha256=checksum,
-702         )
-703 
-704     async def import_user_data(
-705         self, user_id: uuid.UUID, data: SystemImportRequest
-706     ) -> SystemImportResponse:
-707         """Імпортує налаштування тарифів та бюджетів із обов'язковою перевіркою SHA-256."""
-708         expected = self.compute_bundle_checksum(
-709             data.tariffs, data.power_lines, data.budgets
-710         )
-711         if expected != data.checksum_sha256:
-712             raise BadRequestException(
-713                 "Import payload integrity verification failed: SHA-256 mismatch"
-714             )
-715 
-716         imported_tariffs = 0
-717         for item in data.tariffs:
-718             await self.tariff_repo.create(
-719                 user_id=user_id,
-720                 name=str(item.get("name", "Imported Tariff")),
-721                 currency=str(item.get("currency", "UAH")),
-722                 day_rate_per_kwh=Decimal(str(item.get("day_rate_per_kwh", "4.3200"))),
-723                 night_multiplier=Decimal(str(item.get("night_multiplier", "0.5000"))),
-724                 is_two_zone=bool(item.get("is_two_zone", True)),
-725             )
-726             imported_tariffs += 1
-727 
-728         imported_budgets = 0
-729         skipped_budgets = 0
-730         user_lines = await self.line_repo.get_by_user(user_id)
-731         allowed_line_ids = {ln.id for ln in user_lines}
-732 
-733         for item in data.budgets:
-734             raw_line_id = item.get("power_line_id")
-735             if not raw_line_id:
-736                 skipped_budgets += 1
-737                 continue
-738             try:
-739                 line_id = uuid.UUID(str(raw_line_id))
-740             except ValueError:
-741                 skipped_budgets += 1
-742                 continue
-743             if line_id not in allowed_line_ids:
-744                 skipped_budgets += 1
-745                 continue
-746             year = int(item.get("year", datetime.now(UTC).year))
-747             month = int(item.get("month", datetime.now(UTC).month))
-748             existing = await self.budget_repo.get_by_line_and_period(
-749                 line_id, year, month
+449                     "forecasted_cost": Decimal(
+450                         str(item.get("forecasted_cost", "0.00"))
+451                     ),
+452                     "warn_notified": bool(item.get("warn_notified", False)),
+453                     "limit_notified": bool(item.get("limit_notified", False)),
+454                 }
+455                 existing_b = await self.budget_repo.get_by_id(budget_id)
+456                 if existing_b is None:
+457                     await self.budget_repo.create(
+458                         id=budget_id, power_line_id=line_id, **budget_fields
+459                     )
+460                 else:
+461                     await self.budget_repo.update(existing_b, **budget_fields)
+462                 restored["budgets"] += 1
+463 
+464             # 4. Часові ряди телеметрії (повний upsert усіх полів)
+465             for item in tables.get("telemetry_readings", []):
+466                 reading_id = uuid.UUID(item["id"])
+467                 line_id = uuid.UUID(item["power_line_id"])
+468                 if await self.line_repo.get_by_id(line_id) is None:
+469                     continue
+470                 existing_r = await self.session.get(TelemetryReading, reading_id)
+471                 recorded_at = datetime.fromisoformat(item["recorded_at"])
+472                 voltage_rms = Decimal(str(item["voltage_rms"]))
+473                 current_rms = Decimal(str(item["current_rms"]))
+474                 active_power = Decimal(str(item["active_power"]))
+475                 power_factor = Decimal(str(item["power_factor"]))
+476                 energy_delta_kwh = Decimal(str(item["energy_delta_kwh"]))
+477                 tariff_zone = str(item["tariff_zone"])
+478                 cost_delta = Decimal(str(item["cost_delta"]))
+479                 is_buffered = bool(item.get("is_buffered", False))
+480                 is_interpolated = bool(item.get("is_interpolated", False))
+481                 if existing_r is None:
+482                     self.session.add(
+483                         TelemetryReading(
+484                             id=reading_id,
+485                             power_line_id=line_id,
+486                             recorded_at=recorded_at,
+487                             voltage_rms=voltage_rms,
+488                             current_rms=current_rms,
+489                             active_power=active_power,
+490                             power_factor=power_factor,
+491                             energy_delta_kwh=energy_delta_kwh,
+492                             tariff_zone=tariff_zone,
+493                             cost_delta=cost_delta,
+494                             is_buffered=is_buffered,
+495                             is_interpolated=is_interpolated,
+496                         )
+497                     )
+498                 else:
+499                     existing_r.power_line_id = line_id
+500                     existing_r.recorded_at = recorded_at
+501                     existing_r.voltage_rms = voltage_rms
+502                     existing_r.current_rms = current_rms
+503                     existing_r.active_power = active_power
+504                     existing_r.power_factor = power_factor
+505                     existing_r.energy_delta_kwh = energy_delta_kwh
+506                     existing_r.tariff_zone = tariff_zone
+507                     existing_r.cost_delta = cost_delta
+508                     existing_r.is_buffered = is_buffered
+509                     existing_r.is_interpolated = is_interpolated
+510                 restored["telemetry_readings"] += 1
+511 
+512             # 5. Аномальні події (повний upsert усіх полів)
+513             for item in tables.get("anomaly_events", []):
+514                 anom_id = uuid.UUID(item["id"])
+515                 line_id = uuid.UUID(item["power_line_id"])
+516                 if await self.line_repo.get_by_id(line_id) is None:
+517                     continue
+518                 existing_a = await self.session.get(AnomalyEvent, anom_id)
+519                 detected_at = datetime.fromisoformat(item["detected_at"])
+520                 delta_w = Decimal(str(item["delta_power_watts"]))
+521                 peak_w = Decimal(str(item["peak_power_watts"]))
+522                 if existing_a is None:
+523                     self.session.add(
+524                         AnomalyEvent(
+525                             id=anom_id,
+526                             power_line_id=line_id,
+527                             detected_at=detected_at,
+528                             anomaly_type=item["anomaly_type"],
+529                             delta_power_watts=delta_w,
+530                             peak_power_watts=peak_w,
+531                             user_appliance_label=item.get("user_appliance_label"),
+532                             llm_explanation=item.get("llm_explanation"),
+533                             is_acknowledged=bool(item.get("is_acknowledged", False)),
+534                         )
+535                     )
+536                 else:
+537                     existing_a.power_line_id = line_id
+538                     existing_a.detected_at = detected_at
+539                     existing_a.anomaly_type = item["anomaly_type"]
+540                     existing_a.delta_power_watts = delta_w
+541                     existing_a.peak_power_watts = peak_w
+542                     existing_a.user_appliance_label = item.get("user_appliance_label")
+543                     existing_a.llm_explanation = item.get("llm_explanation")
+544                     existing_a.is_acknowledged = bool(
+545                         item.get("is_acknowledged", False)
+546                     )
+547                 restored["anomaly_events"] += 1
+548 
+549             # 6. Профілі навантаження (повний upsert усіх полів)
+550             for item in tables.get("load_profiles", []):
+551                 profile_id = uuid.UUID(item["id"])
+552                 line_id = uuid.UUID(item["power_line_id"])
+553                 if await self.line_repo.get_by_id(line_id) is None:
+554                     continue
+555                 existing_p = await self.session.get(LoadProfile, profile_id)
+556                 if existing_p is None:
+557                     self.session.add(
+558                         LoadProfile(
+559                             id=profile_id,
+560                             power_line_id=line_id,
+561                             name=str(item["name"]),
+562                             description=item.get("description"),
+563                             readings_payload=item.get("readings_payload", []),
+564                         )
+565                     )
+566                 else:
+567                     existing_p.power_line_id = line_id
+568                     existing_p.name = str(item["name"])
+569                     existing_p.description = item.get("description")
+570                     existing_p.readings_payload = item.get("readings_payload", [])
+571                 restored["load_profiles"] += 1
+572 
+573             # 7. Сповіщення (повний upsert усіх полів)
+574             for item in tables.get("notifications", []):
+575                 notif_id = uuid.UUID(item["id"])
+576                 user_id = uuid.UUID(item["user_id"])
+577                 if await self.session.get(User, user_id) is None:
+578                     continue
+579                 existing_n = await self.session.get(Notification, notif_id)
+580                 notif_line_id = (
+581                     uuid.UUID(item["power_line_id"])
+582                     if item.get("power_line_id")
+583                     else None
+584                 )
+585                 sent_at = (
+586                     datetime.fromisoformat(item["sent_at"])
+587                     if item.get("sent_at")
+588                     else None
+589                 )
+590                 if existing_n is None:
+591                     self.session.add(
+592                         Notification(
+593                             id=notif_id,
+594                             user_id=user_id,
+595                             power_line_id=notif_line_id,
+596                             notification_type=item["notification_type"],
+597                             title=str(item["title"]),
+598                             body=str(item["body"]),
+599                             is_read=bool(item.get("is_read", False)),
+600                             sent_at=sent_at,
+601                         )
+602                     )
+603                 else:
+604                     existing_n.user_id = user_id
+605                     existing_n.power_line_id = notif_line_id
+606                     existing_n.notification_type = item["notification_type"]
+607                     existing_n.title = str(item["title"])
+608                     existing_n.body = str(item["body"])
+609                     existing_n.is_read = bool(item.get("is_read", False))
+610                     existing_n.sent_at = sent_at
+611                 restored["notifications"] += 1
+612 
+613             await self.session.flush()
+614 
+615         return restored
+616 
+617     async def restore_from_file(
+618         self,
+619         file_path: Path,
+620         expected_sha256: str | None = None,
+621         dry_run: bool = False,
+622     ) -> dict[str, Any]:
+623         """Початкове відновлення БД напряму з JSON-файлу бекапу (без запису SystemBackup і без авторизації)."""
+624         payload, actual_hash = self.parse_and_validate_backup_file(
+625             file_path, expected_sha256=expected_sha256
+626         )
+627         restored = await self.restore_from_payload(payload, dry_run=dry_run)
+628         return {
+629             "filename": file_path.name,
+630             "checksum_sha256": actual_hash,
+631             "dry_run": dry_run,
+632             "table_row_counts": payload["row_counts"],
+633             "restored_records": restored,
+634         }
+635 
+636     async def restore_backup(
+637         self, backup_id: uuid.UUID, admin_user_id: uuid.UUID, dry_run: bool = True
+638     ) -> BackupRestoreResponse:
+639         """Перевіряє або виконує повне транзакційне відновлення (upsert) усіх таблиць із резервної копії."""
+640         backup = await self.backup_repo.get_by_id(backup_id)
+641         if not backup:
+642             raise NotFoundException("Backup record not found")
+643 
+644         payload = await self._load_and_validate_backup(backup)
+645         row_counts: dict[str, int] = payload["row_counts"]
+646         restored = await self.restore_from_payload(payload, dry_run=dry_run)
+647 
+648         now = datetime.now(UTC)
+649         await self.record_audit(
+650             user_id=admin_user_id,
+651             action="RESTORE_BACKUP_DRY_RUN" if dry_run else "RESTORE_BACKUP",
+652             entity_type="SystemBackup",
+653             entity_id=str(backup.id),
+654             details={"dry_run": dry_run, "restored_records": restored},
+655         )
+656         return BackupRestoreResponse(
+657             backup_id=backup.id,
+658             filename=backup.filename,
+659             dry_run=dry_run,
+660             checksum_verified=True,
+661             table_row_counts=row_counts,
+662             restored_records=restored,
+663             restored_at=now,
+664         )
+665 
+666     @staticmethod
+667     def compute_bundle_checksum(
+668         tariffs: list[dict[str, Any]],
+669         power_lines: list[dict[str, Any]],
+670         budgets: list[dict[str, Any]],
+671     ) -> str:
+672         """Обчислює канонічну SHA-256 контрольну суму для пакета експорту/імпорту."""
+673         canonical = json.dumps(
+674             {
+675                 "tariffs": tariffs,
+676                 "power_lines": power_lines,
+677                 "budgets": budgets,
+678             },
+679             sort_keys=True,
+680         ).encode("utf-8")
+681         return hashlib.sha256(canonical).hexdigest()
+682 
+683     async def export_user_data(self, user_id: uuid.UUID) -> SystemExportBundle:
+684         """Експортує конфігурації тарифів, ліній та бюджетів користувача з SHA-256 підписом."""
+685         tariffs = await self.tariff_repo.get_by_user(user_id)
+686         lines = await self.line_repo.get_by_user(user_id)
+687         budgets = await self.budget_repo.get_by_user(user_id)
+688 
+689         tariffs_data = [
+690             {
+691                 "name": t.name,
+692                 "currency": t.currency,
+693                 "day_rate_per_kwh": str(t.day_rate_per_kwh),
+694                 "night_multiplier": str(t.night_multiplier),
+695                 "is_two_zone": t.is_two_zone,
+696             }
+697             for t in tariffs
+698         ]
+699         lines_data = [
+700             {
+701                 "id": str(ln.id),
+702                 "name": ln.name,
+703                 "device_uid": ln.device_uid,
+704                 "nominal_voltage": str(ln.nominal_voltage),
+705                 "max_current_limit": str(ln.max_current_limit),
+706                 "spike_threshold_watts": str(ln.spike_threshold_watts),
+707             }
+708             for ln in lines
+709         ]
+710         budgets_data = [
+711             {
+712                 "power_line_id": str(b.power_line_id),
+713                 "year": b.year,
+714                 "month": b.month,
+715                 "limit_amount": str(b.limit_amount),
+716                 "consumed_kwh": str(b.consumed_kwh),
+717                 "accumulated_cost": str(b.accumulated_cost),
+718             }
+719             for b in budgets
+720         ]
+721 
+722         checksum = self.compute_bundle_checksum(tariffs_data, lines_data, budgets_data)
+723 
+724         await self.record_audit(
+725             user_id=user_id,
+726             action="EXPORT_DATA",
+727             entity_type="UserConfig",
+728             entity_id=str(user_id),
+729             details={"checksum_sha256": checksum},
+730         )
+731         return SystemExportBundle(
+732             exported_at=datetime.now(UTC),
+733             user_id=user_id,
+734             tariffs=tariffs_data,
+735             power_lines=lines_data,
+736             budgets=budgets_data,
+737             checksum_sha256=checksum,
+738         )
+739 
+740     async def import_user_data(
+741         self, user_id: uuid.UUID, data: SystemImportRequest
+742     ) -> SystemImportResponse:
+743         """Імпортує налаштування тарифів та бюджетів із обов'язковою перевіркою SHA-256."""
+744         expected = self.compute_bundle_checksum(
+745             data.tariffs, data.power_lines, data.budgets
+746         )
+747         if expected != data.checksum_sha256:
+748             raise BadRequestException(
+749                 "Import payload integrity verification failed: SHA-256 mismatch"
 750             )
-751             if existing is not None:
-752                 skipped_budgets += 1
-753                 continue
-754             await self.budget_repo.create(
-755                 power_line_id=line_id,
-756                 year=year,
-757                 month=month,
-758                 limit_amount=Decimal(str(item.get("limit_amount", "1500.00"))),
-759             )
-760             imported_budgets += 1
-761 
-762         await self.record_audit(
-763             user_id=user_id,
-764             action="IMPORT_DATA",
-765             entity_type="UserConfig",
-766             entity_id=str(user_id),
-767             details={
-768                 "imported_tariffs": imported_tariffs,
-769                 "imported_budgets": imported_budgets,
-770                 "skipped_budgets": skipped_budgets,
-771             },
-772         )
-773         return SystemImportResponse(
-774             imported_tariffs=imported_tariffs,
-775             imported_budgets=imported_budgets,
-776             skipped_budgets=skipped_budgets,
-777             integrity_verified=True,
-778         )
-779 
-780     async def export_consumption_csv(
-781         self,
-782         user: User,
-783         power_line_id: uuid.UUID,
-784         start_time: datetime | None = None,
-785         end_time: datetime | None = None,
-786     ) -> tuple[str, str]:
-787         """Формує CSV-звіт споживання лінії з урахуванням часового поясу та системи одиниць користувача."""
-788         line = await self.line_repo.get_by_id_with_tariff(power_line_id)
-789         if not line:
-790             raise NotFoundException("Power line not found")
-791         if line.user_id != user.id and not user.is_superuser:
-792             raise ForbiddenException("Access to this power line is forbidden")
-793 
-794         readings = (
-795             await self.telemetry_repo.get_range_for_line(
-796                 power_line_id=power_line_id,
-797                 start_time=start_time,
-798                 end_time=end_time,
-799                 limit=None,
-800             )
-801             if self.telemetry_repo is not None
-802             else []
-803         )
-804 
-805         _, energy_unit = convert_energy(Decimal(0), user.measurement_system)
-806         _, power_unit = convert_power(Decimal(0), user.measurement_system)
-807         currency = line.tariff.currency if line.tariff is not None else "UAH"
-808 
-809         buf = io.StringIO()
-810         buf.write("\ufeff")  # UTF-8 BOM для коректного відкриття кирилиці в Excel
-811         writer = csv.writer(buf)
-812         writer.writerow(
-813             [
-814                 "timestamp_utc",
-815                 f"timestamp_local ({user.timezone})",
-816                 "voltage_rms_V",
-817                 "current_rms_A",
-818                 f"active_power ({power_unit})",
-819                 "power_factor",
-820                 f"energy_delta ({energy_unit})",
-821                 "tariff_zone",
-822                 f"cost_delta ({currency})",
-823                 "is_buffered",
-824                 "is_interpolated",
-825             ]
-826         )
-827 
-828         for r in readings:
-829             disp_p, _ = convert_power(r.active_power, user.measurement_system)
-830             disp_e, _ = convert_energy(r.energy_delta_kwh, user.measurement_system)
-831             local_str = format_datetime_localized(
-832                 r.recorded_at, user.timezone, user.locale
-833             )
-834             writer.writerow(
-835                 [
-836                     r.recorded_at.isoformat(),
-837                     local_str,
-838                     str(r.voltage_rms),
-839                     str(r.current_rms),
-840                     str(disp_p),
-841                     str(r.power_factor),
-842                     str(disp_e),
-843                     r.tariff_zone,
-844                     str(r.cost_delta),
-845                     str(r.is_buffered),
-846                     str(r.is_interpolated),
-847                 ]
-848             )
-849 
-850         await self.record_audit(
-851             user_id=user.id,
-852             action="EXPORT_CSV_REPORT",
-853             entity_type="PowerLine",
-854             entity_id=str(power_line_id),
-855             details={
-856                 "rows_exported": len(readings),
-857                 "unit_system": user.measurement_system.value,
-858             },
-859         )
-860         filename = f"energymon_report_{line.device_uid}_{datetime.now(UTC).strftime('%Y%m%d')}.csv"
-861         return filename, buf.getvalue()
-862 
-863     async def export_gdpr_personal_data(self, user: User) -> GdprExportBundle:
-864         """Експортує повний набір персональних даних користувача за ст. 20 GDPR."""
-865         bundle = await self.export_user_data(user.id)
-866 
-867         anom_count_q = (
-868             select(func.count(AnomalyEvent.id))
-869             .join(PowerLine, AnomalyEvent.power_line_id == PowerLine.id)
-870             .where(PowerLine.user_id == user.id)
-871         )
-872         notif_count_q = select(func.count(Notification.id)).where(
-873             Notification.user_id == user.id
-874         )
-875         anomalies_count = int((await self.session.execute(anom_count_q)).scalar_one())
-876         notifications_count = int(
-877             (await self.session.execute(notif_count_q)).scalar_one()
-878         )
-879 
-880         profile = {
-881             "id": str(user.id),
-882             "email": user.email,
-883             "first_name": user.first_name,
-884             "last_name": user.last_name,
-885             "role": user.role.value,
-886             "subscription_tier": user.subscription_tier.value,
-887             "locale": user.locale,
-888             "timezone": user.timezone,
-889             "measurement_system": user.measurement_system.value,
-890             "created_at": user.created_at.isoformat(),
-891         }
-892         canonical = json.dumps(
-893             {
-894                 "profile": profile,
-895                 "tariffs": bundle.tariffs,
-896                 "power_lines": bundle.power_lines,
-897                 "budgets": bundle.budgets,
-898             },
-899             sort_keys=True,
-900         ).encode("utf-8")
-901         checksum = hashlib.sha256(canonical).hexdigest()
+751 
+752         imported_tariffs = 0
+753         for item in data.tariffs:
+754             await self.tariff_repo.create(
+755                 user_id=user_id,
+756                 name=str(item.get("name", "Imported Tariff")),
+757                 currency=str(item.get("currency", "UAH")),
+758                 day_rate_per_kwh=Decimal(str(item.get("day_rate_per_kwh", "4.3200"))),
+759                 night_multiplier=Decimal(str(item.get("night_multiplier", "0.5000"))),
+760                 is_two_zone=bool(item.get("is_two_zone", True)),
+761             )
+762             imported_tariffs += 1
+763 
+764         imported_budgets = 0
+765         skipped_budgets = 0
+766         user_lines = await self.line_repo.get_by_user(user_id)
+767         allowed_line_ids = {ln.id for ln in user_lines}
+768 
+769         for item in data.budgets:
+770             raw_line_id = item.get("power_line_id")
+771             if not raw_line_id:
+772                 skipped_budgets += 1
+773                 continue
+774             try:
+775                 line_id = uuid.UUID(str(raw_line_id))
+776             except ValueError:
+777                 skipped_budgets += 1
+778                 continue
+779             if line_id not in allowed_line_ids:
+780                 skipped_budgets += 1
+781                 continue
+782             year = int(item.get("year", datetime.now(UTC).year))
+783             month = int(item.get("month", datetime.now(UTC).month))
+784             existing = await self.budget_repo.get_by_line_and_period(
+785                 line_id, year, month
+786             )
+787             if existing is not None:
+788                 skipped_budgets += 1
+789                 continue
+790             await self.budget_repo.create(
+791                 power_line_id=line_id,
+792                 year=year,
+793                 month=month,
+794                 limit_amount=Decimal(str(item.get("limit_amount", "1500.00"))),
+795             )
+796             imported_budgets += 1
+797 
+798         await self.record_audit(
+799             user_id=user_id,
+800             action="IMPORT_DATA",
+801             entity_type="UserConfig",
+802             entity_id=str(user_id),
+803             details={
+804                 "imported_tariffs": imported_tariffs,
+805                 "imported_budgets": imported_budgets,
+806                 "skipped_budgets": skipped_budgets,
+807             },
+808         )
+809         return SystemImportResponse(
+810             imported_tariffs=imported_tariffs,
+811             imported_budgets=imported_budgets,
+812             skipped_budgets=skipped_budgets,
+813             integrity_verified=True,
+814         )
+815 
+816     async def export_consumption_csv(
+817         self,
+818         user: User,
+819         power_line_id: uuid.UUID,
+820         start_time: datetime | None = None,
+821         end_time: datetime | None = None,
+822     ) -> tuple[str, str]:
+823         """Формує CSV-звіт споживання лінії з урахуванням часового поясу та системи одиниць користувача."""
+824         line = await self.line_repo.get_by_id_with_tariff(power_line_id)
+825         if not line:
+826             raise NotFoundException("Power line not found")
+827         if line.user_id != user.id and not user.is_superuser:
+828             raise ForbiddenException("Access to this power line is forbidden")
+829 
+830         readings = (
+831             await self.telemetry_repo.get_range_for_line(
+832                 power_line_id=power_line_id,
+833                 start_time=start_time,
+834                 end_time=end_time,
+835                 limit=None,
+836             )
+837             if self.telemetry_repo is not None
+838             else []
+839         )
+840 
+841         _, energy_unit = convert_energy(Decimal(0), user.measurement_system)
+842         _, power_unit = convert_power(Decimal(0), user.measurement_system)
+843         currency = line.tariff.currency if line.tariff is not None else "UAH"
+844 
+845         buf = io.StringIO()
+846         buf.write("\ufeff")  # UTF-8 BOM для коректного відкриття кирилиці в Excel
+847         writer = csv.writer(buf)
+848         writer.writerow(
+849             [
+850                 "timestamp_utc",
+851                 f"timestamp_local ({user.timezone})",
+852                 "voltage_rms_V",
+853                 "current_rms_A",
+854                 f"active_power ({power_unit})",
+855                 "power_factor",
+856                 f"energy_delta ({energy_unit})",
+857                 "tariff_zone",
+858                 f"cost_delta ({currency})",
+859                 "is_buffered",
+860                 "is_interpolated",
+861             ]
+862         )
+863 
+864         for r in readings:
+865             disp_p, _ = convert_power(r.active_power, user.measurement_system)
+866             disp_e, _ = convert_energy(r.energy_delta_kwh, user.measurement_system)
+867             local_str = format_datetime_localized(
+868                 r.recorded_at, user.timezone, user.locale
+869             )
+870             writer.writerow(
+871                 [
+872                     r.recorded_at.isoformat(),
+873                     local_str,
+874                     str(r.voltage_rms),
+875                     str(r.current_rms),
+876                     str(disp_p),
+877                     str(r.power_factor),
+878                     str(disp_e),
+879                     r.tariff_zone,
+880                     str(r.cost_delta),
+881                     str(r.is_buffered),
+882                     str(r.is_interpolated),
+883                 ]
+884             )
+885 
+886         await self.record_audit(
+887             user_id=user.id,
+888             action="EXPORT_CSV_REPORT",
+889             entity_type="PowerLine",
+890             entity_id=str(power_line_id),
+891             details={
+892                 "rows_exported": len(readings),
+893                 "unit_system": user.measurement_system.value,
+894             },
+895         )
+896         filename = f"energymon_report_{line.device_uid}_{datetime.now(UTC).strftime('%Y%m%d')}.csv"
+897         return filename, buf.getvalue()
+898 
+899     async def export_gdpr_personal_data(self, user: User) -> GdprExportBundle:
+900         """Експортує повний набір персональних даних користувача за ст. 20 GDPR."""
+901         bundle = await self.export_user_data(user.id)
 902 
-903         await self.record_audit(
-904             user_id=user.id,
-905             action="GDPR_EXPORT",
-906             entity_type="User",
-907             entity_id=str(user.id),
-908             details={"checksum_sha256": checksum},
-909         )
-910         return GdprExportBundle(
-911             exported_at=datetime.now(UTC),
-912             profile=profile,
-913             tariffs=bundle.tariffs,
-914             power_lines=bundle.power_lines,
-915             budgets=bundle.budgets,
-916             anomalies_count=anomalies_count,
-917             notifications_count=notifications_count,
-918             checksum_sha256=checksum,
-919         )
-920 
-921     async def get_system_stats(self) -> SystemStatsRead:
-922         """Збирає агреговану системну статистику для адміністративної панелі."""
-923         total_users = int(
-924             (await self.session.execute(select(func.count(User.id)))).scalar_one()
-925         )
-926         active_users = int(
-927             (
-928                 await self.session.execute(
-929                     select(func.count(User.id)).where(
-930                         User.status == UserStatus.ACTIVE, User.is_deleted.is_(False)
-931                     )
-932                 )
-933             ).scalar_one()
-934         )
-935         pro_users = int(
-936             (
-937                 await self.session.execute(
-938                     select(func.count(User.id)).where(
-939                         User.subscription_tier == SubscriptionTier.PRO
-940                     )
-941                 )
-942             ).scalar_one()
-943         )
-944         total_lines = int(
-945             (await self.session.execute(select(func.count(PowerLine.id)))).scalar_one()
-946         )
-947         active_lines = int(
-948             (
-949                 await self.session.execute(
-950                     select(func.count(PowerLine.id)).where(
-951                         PowerLine.is_active.is_(True)
-952                     )
-953                 )
-954             ).scalar_one()
+903         anom_count_q = (
+904             select(func.count(AnomalyEvent.id))
+905             .join(PowerLine, AnomalyEvent.power_line_id == PowerLine.id)
+906             .where(PowerLine.user_id == user.id)
+907         )
+908         notif_count_q = select(func.count(Notification.id)).where(
+909             Notification.user_id == user.id
+910         )
+911         anomalies_count = int((await self.session.execute(anom_count_q)).scalar_one())
+912         notifications_count = int(
+913             (await self.session.execute(notif_count_q)).scalar_one()
+914         )
+915 
+916         profile = {
+917             "id": str(user.id),
+918             "email": user.email,
+919             "first_name": user.first_name,
+920             "last_name": user.last_name,
+921             "role": user.role.value,
+922             "subscription_tier": user.subscription_tier.value,
+923             "locale": user.locale,
+924             "timezone": user.timezone,
+925             "measurement_system": user.measurement_system.value,
+926             "created_at": user.created_at.isoformat(),
+927         }
+928         canonical = json.dumps(
+929             {
+930                 "profile": profile,
+931                 "tariffs": bundle.tariffs,
+932                 "power_lines": bundle.power_lines,
+933                 "budgets": bundle.budgets,
+934             },
+935             sort_keys=True,
+936         ).encode("utf-8")
+937         checksum = hashlib.sha256(canonical).hexdigest()
+938 
+939         await self.record_audit(
+940             user_id=user.id,
+941             action="GDPR_EXPORT",
+942             entity_type="User",
+943             entity_id=str(user.id),
+944             details={"checksum_sha256": checksum},
+945         )
+946         return GdprExportBundle(
+947             exported_at=datetime.now(UTC),
+948             profile=profile,
+949             tariffs=bundle.tariffs,
+950             power_lines=bundle.power_lines,
+951             budgets=bundle.budgets,
+952             anomalies_count=anomalies_count,
+953             notifications_count=notifications_count,
+954             checksum_sha256=checksum,
 955         )
-956         total_readings = int(
-957             (
-958                 await self.session.execute(select(func.count(TelemetryReading.id)))
-959             ).scalar_one()
-960         )
-961         total_anomalies = int(
-962             (
-963                 await self.session.execute(select(func.count(AnomalyEvent.id)))
-964             ).scalar_one()
-965         )
-966         total_budgets = int(
-967             (await self.session.execute(select(func.count(Budget.id)))).scalar_one()
-968         )
-969         total_notifications = int(
-970             (
-971                 await self.session.execute(select(func.count(Notification.id)))
-972             ).scalar_one()
-973         )
-974         total_backups = int(
-975             (
-976                 await self.session.execute(select(func.count(SystemBackup.id)))
-977             ).scalar_one()
-978         )
-979         total_audit_logs = int(
-980             (await self.session.execute(select(func.count(AuditLog.id)))).scalar_one()
-981         )
-982 
-983         return SystemStatsRead(
-984             generated_at=datetime.now(UTC),
-985             total_users=total_users,
-986             active_users=active_users,
-987             pro_users=pro_users,
-988             total_power_lines=total_lines,
-989             active_power_lines=active_lines,
-990             total_telemetry_readings=total_readings,
-991             total_anomalies=total_anomalies,
-992             total_budgets=total_budgets,
-993             total_notifications=total_notifications,
-994             total_backups=total_backups,
-995             total_audit_logs=total_audit_logs,
+956 
+957     async def get_system_stats(self) -> SystemStatsRead:
+958         """Збирає агреговану системну статистику для адміністративної панелі."""
+959         total_users = int(
+960             (await self.session.execute(select(func.count(User.id)))).scalar_one()
+961         )
+962         active_users = int(
+963             (
+964                 await self.session.execute(
+965                     select(func.count(User.id)).where(
+966                         User.status == UserStatus.ACTIVE, User.is_deleted.is_(False)
+967                     )
+968                 )
+969             ).scalar_one()
+970         )
+971         pro_users = int(
+972             (
+973                 await self.session.execute(
+974                     select(func.count(User.id)).where(
+975                         User.subscription_tier == SubscriptionTier.PRO
+976                     )
+977                 )
+978             ).scalar_one()
+979         )
+980         total_lines = int(
+981             (await self.session.execute(select(func.count(PowerLine.id)))).scalar_one()
+982         )
+983         active_lines = int(
+984             (
+985                 await self.session.execute(
+986                     select(func.count(PowerLine.id)).where(
+987                         PowerLine.is_active.is_(True)
+988                     )
+989                 )
+990             ).scalar_one()
+991         )
+992         total_readings = int(
+993             (
+994                 await self.session.execute(select(func.count(TelemetryReading.id)))
+995             ).scalar_one()
 996         )
-997 
-998     @staticmethod
-999     def inspect_certificates(
-1000         certs_dir: Path | None = None,
-1001     ) -> list[CertificateInfoRead]:
-1002         """Сканує директорію сертифікатів та повертає інформацію про термін дії TLS-сертифікатів."""
-1003         directory = certs_dir or DEFAULT_CERTS_DIR
-1004         if not directory.exists():
-1005             return []
-1006 
-1007         now = datetime.now(UTC)
-1008         results: list[CertificateInfoRead] = []
-1009         for cert_file in sorted(directory.iterdir()):
-1010             if cert_file.suffix.lower() not in {".pem", ".crt"}:
-1011                 continue
-1012             try:
-1013                 cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
-1014                 not_before = cert.not_valid_before_utc
-1015                 not_after = cert.not_valid_after_utc
-1016                 days_left = (not_after - now).days
-1017                 results.append(
-1018                     CertificateInfoRead(
-1019                         filename=cert_file.name,
-1020                         subject=cert.subject.rfc4514_string(),
-1021                         issuer=cert.issuer.rfc4514_string(),
-1022                         not_valid_before=not_before,
-1023                         not_valid_after=not_after,
-1024                         days_remaining=days_left,
-1025                         is_expired=now > not_after,
-1026                         fingerprint_sha256=cert.fingerprint(hashes.SHA256()).hex(),
-1027                     )
-1028                 )
-1029             except ValueError, OSError:
-1030                 continue
-1031         return results
-1032 
-1033     @staticmethod
-1034     def build_self_signed_certificate(
-1035         data: CertificateGenerateRequest,
+997         total_anomalies = int(
+998             (
+999                 await self.session.execute(select(func.count(AnomalyEvent.id)))
+1000             ).scalar_one()
+1001         )
+1002         total_budgets = int(
+1003             (await self.session.execute(select(func.count(Budget.id)))).scalar_one()
+1004         )
+1005         total_notifications = int(
+1006             (
+1007                 await self.session.execute(select(func.count(Notification.id)))
+1008             ).scalar_one()
+1009         )
+1010         total_backups = int(
+1011             (
+1012                 await self.session.execute(select(func.count(SystemBackup.id)))
+1013             ).scalar_one()
+1014         )
+1015         total_audit_logs = int(
+1016             (await self.session.execute(select(func.count(AuditLog.id)))).scalar_one()
+1017         )
+1018 
+1019         return SystemStatsRead(
+1020             generated_at=datetime.now(UTC),
+1021             total_users=total_users,
+1022             active_users=active_users,
+1023             pro_users=pro_users,
+1024             total_power_lines=total_lines,
+1025             active_power_lines=active_lines,
+1026             total_telemetry_readings=total_readings,
+1027             total_anomalies=total_anomalies,
+1028             total_budgets=total_budgets,
+1029             total_notifications=total_notifications,
+1030             total_backups=total_backups,
+1031             total_audit_logs=total_audit_logs,
+1032         )
+1033 
+1034     @staticmethod
+1035     def inspect_certificates(
 1036         certs_dir: Path | None = None,
-1037     ) -> CertificateInfoRead:
-1038         """Генерує локальний самопідписаний X.509 TLS-сертифікат та зберігає PEM-файли."""
+1037     ) -> list[CertificateInfoRead]:
+1038         """Сканує директорію сертифікатів та повертає інформацію про термін дії TLS-сертифікатів."""
 1039         directory = certs_dir or DEFAULT_CERTS_DIR
-1040         directory.mkdir(parents=True, exist_ok=True)
-1041 
-1042         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-1043         subject = issuer = x509.Name(
-1044             [
-1045                 x509.NameAttribute(NameOID.COUNTRY_NAME, "UA"),
-1046                 x509.NameAttribute(NameOID.ORGANIZATION_NAME, "EnergyMonitor"),
-1047                 x509.NameAttribute(NameOID.COMMON_NAME, data.common_name),
-1048             ]
-1049         )
-1050         now = datetime.now(UTC)
-1051         not_after = now + timedelta(days=data.valid_days)
-1052 
-1053         cert = (
-1054             x509.CertificateBuilder()
-1055             .subject_name(subject)
-1056             .issuer_name(issuer)
-1057             .public_key(private_key.public_key())
-1058             .serial_number(x509.random_serial_number())
-1059             .not_valid_before(now)
-1060             .not_valid_after(not_after)
-1061             .add_extension(
-1062                 x509.SubjectAlternativeName([x509.DNSName(data.common_name)]),
-1063                 critical=False,
-1064             )
-1065             .sign(private_key, hashes.SHA256())
-1066         )
-1067 
-1068         safe_name = data.common_name.replace("*", "wildcard").replace(" ", "_")
-1069         cert_path = directory / f"{safe_name}.pem"
-1070         key_path = directory / f"{safe_name}-key.pem"
-1071 
-1072         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-1073         key_path.write_bytes(
-1074             private_key.private_bytes(
-1075                 encoding=serialization.Encoding.PEM,
-1076                 format=serialization.PrivateFormat.TraditionalOpenSSL,
-1077                 encryption_algorithm=serialization.NoEncryption(),
-1078             )
-1079         )
-1080 
-1081         fingerprint = cert.fingerprint(hashes.SHA256()).hex()
-1082         return CertificateInfoRead(
-1083             filename=cert_path.name,
-1084             subject=cert.subject.rfc4514_string(),
-1085             issuer=cert.issuer.rfc4514_string(),
-1086             not_valid_before=cert.not_valid_before_utc,
-1087             not_valid_after=cert.not_valid_after_utc,
-1088             days_remaining=(cert.not_valid_after_utc - now).days,
-1089             is_expired=False,
-1090             fingerprint_sha256=fingerprint,
-1091         )
-1092 
-1093     async def generate_self_signed_certificate(
-1094         self,
-1095         admin_user_id: uuid.UUID,
-1096         data: CertificateGenerateRequest,
-1097         certs_dir: Path | None = None,
-1098     ) -> CertificateInfoRead:
-1099         """Генерує самопідписаний TLS-сертифікат X.509 та фіксує дію в журналі аудиту."""
-1100         info = self.build_self_signed_certificate(data=data, certs_dir=certs_dir)
-1101         await self.record_audit(
-1102             user_id=admin_user_id,
-1103             action="GENERATE_TLS_CERTIFICATE",
-1104             entity_type="Certificate",
-1105             entity_id=info.filename,
-1106             details={
-1107                 "common_name": data.common_name,
-1108                 "valid_days": data.valid_days,
-1109                 "fingerprint_sha256": info.fingerprint_sha256,
-1110             },
-1111         )
-1112         return info
+1040         if not directory.exists():
+1041             return []
+1042 
+1043         now = datetime.now(UTC)
+1044         results: list[CertificateInfoRead] = []
+1045         for cert_file in sorted(directory.iterdir()):
+1046             if cert_file.suffix.lower() not in {".pem", ".crt"}:
+1047                 continue
+1048             try:
+1049                 cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
+1050                 not_before = cert.not_valid_before_utc
+1051                 not_after = cert.not_valid_after_utc
+1052                 days_left = (not_after - now).days
+1053                 results.append(
+1054                     CertificateInfoRead(
+1055                         filename=cert_file.name,
+1056                         subject=cert.subject.rfc4514_string(),
+1057                         issuer=cert.issuer.rfc4514_string(),
+1058                         not_valid_before=not_before,
+1059                         not_valid_after=not_after,
+1060                         days_remaining=days_left,
+1061                         is_expired=now > not_after,
+1062                         fingerprint_sha256=cert.fingerprint(hashes.SHA256()).hex(),
+1063                     )
+1064                 )
+1065             except ValueError, OSError:
+1066                 continue
+1067         return results
+1068 
+1069     @staticmethod
+1070     def build_self_signed_certificate(
+1071         data: CertificateGenerateRequest,
+1072         certs_dir: Path | None = None,
+1073     ) -> CertificateInfoRead:
+1074         """Генерує локальний самопідписаний X.509 TLS-сертифікат та зберігає PEM-файли."""
+1075         directory = certs_dir or DEFAULT_CERTS_DIR
+1076         directory.mkdir(parents=True, exist_ok=True)
+1077 
+1078         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+1079         subject = issuer = x509.Name(
+1080             [
+1081                 x509.NameAttribute(NameOID.COUNTRY_NAME, "UA"),
+1082                 x509.NameAttribute(NameOID.ORGANIZATION_NAME, "EnergyMonitor"),
+1083                 x509.NameAttribute(NameOID.COMMON_NAME, data.common_name),
+1084             ]
+1085         )
+1086         now = datetime.now(UTC)
+1087         not_after = now + timedelta(days=data.valid_days)
+1088 
+1089         cert = (
+1090             x509.CertificateBuilder()
+1091             .subject_name(subject)
+1092             .issuer_name(issuer)
+1093             .public_key(private_key.public_key())
+1094             .serial_number(x509.random_serial_number())
+1095             .not_valid_before(now)
+1096             .not_valid_after(not_after)
+1097             .add_extension(
+1098                 x509.SubjectAlternativeName([x509.DNSName(data.common_name)]),
+1099                 critical=False,
+1100             )
+1101             .sign(private_key, hashes.SHA256())
+1102         )
+1103 
+1104         safe_name = data.common_name.replace("*", "wildcard").replace(" ", "_")
+1105         cert_path = directory / f"{safe_name}.pem"
+1106         key_path = directory / f"{safe_name}-key.pem"
+1107 
+1108         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+1109         key_path.write_bytes(
+1110             private_key.private_bytes(
+1111                 encoding=serialization.Encoding.PEM,
+1112                 format=serialization.PrivateFormat.TraditionalOpenSSL,
+1113                 encryption_algorithm=serialization.NoEncryption(),
+1114             )
+1115         )
+1116 
+1117         fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+1118         return CertificateInfoRead(
+1119             filename=cert_path.name,
+1120             subject=cert.subject.rfc4514_string(),
+1121             issuer=cert.issuer.rfc4514_string(),
+1122             not_valid_before=cert.not_valid_before_utc,
+1123             not_valid_after=cert.not_valid_after_utc,
+1124             days_remaining=(cert.not_valid_after_utc - now).days,
+1125             is_expired=False,
+1126             fingerprint_sha256=fingerprint,
+1127         )
+1128 
+1129     async def generate_self_signed_certificate(
+1130         self,
+1131         admin_user_id: uuid.UUID,
+1132         data: CertificateGenerateRequest,
+1133         certs_dir: Path | None = None,
+1134     ) -> CertificateInfoRead:
+1135         """Генерує самопідписаний TLS-сертифікат X.509 та фіксує дію в журналі аудиту."""
+1136         info = self.build_self_signed_certificate(data=data, certs_dir=certs_dir)
+1137         await self.record_audit(
+1138             user_id=admin_user_id,
+1139             action="GENERATE_TLS_CERTIFICATE",
+1140             entity_type="Certificate",
+1141             entity_id=info.filename,
+1142             details={
+1143                 "common_name": data.common_name,
+1144                 "valid_days": data.valid_days,
+1145                 "fingerprint_sha256": info.fingerprint_sha256,
+1146             },
+1147         )
+1148         return info
 Лістинг Б.2 – REST API маршрутизатор адміністрування (backend/app/modules/admin/router.py)
   1 """REST API маршрутизатор для журналу аудиту, резервного копіювання, звітів, GDPR та сертифікатів."""
   2 
@@ -2879,6 +2915,115 @@ GET | /api/v1/admin/gdpr/export | Повне вивантаження персо
 195 ) -> GdprExportBundle:
 196     """Вивантажує повний набір персональних даних користувача відповідно до ст. 20 GDPR."""
 197     return await service.export_gdpr_personal_data(current_user)
+Лістинг Б.3 – CLI-команда початкового відновлення БД із JSON-файлу резервної копії (backend/app/cli/restore_backup.py)
+  1 """CLI-команда початкового відновлення бази даних EnergyMonitor із JSON-файлу резервної копії.
+  2 
+  3 Призначена для сценарію disaster recovery (відновлення на повністю порожній БД після
+  4 повторного розгортання та застосування міграцій Alembic), коли у БД ще немає ні
+  5 авторизованого адміністратора, ні запису SystemBackup.
+  6 
+  7 Використання:
+  8     uv run python -m app.cli.restore_backup --file backups/energymon_backup_*.dump.json
+  9     uv run python -m app.cli.restore_backup --file backup.dump.json --sha256 <hex> --dry-run
+ 10 """
+ 11 
+ 12 from __future__ import annotations
+ 13 
+ 14 import argparse
+ 15 import asyncio
+ 16 import json
+ 17 from pathlib import Path
+ 18 from typing import Any
+ 19 
+ 20 from sqlalchemy.ext.asyncio import AsyncSession
+ 21 
+ 22 from app.core.database import async_session_maker
+ 23 from app.modules.admin.repository import AuditLogRepository, SystemBackupRepository
+ 24 from app.modules.admin.service import AdminService
+ 25 from app.modules.budgets.repository import BudgetRepository
+ 26 from app.modules.lines.repository import PowerLineRepository
+ 27 from app.modules.tariffs.repository import TariffRepository
+ 28 from app.modules.telemetry.repository import TelemetryRepository
+ 29 
+ 30 
+ 31 def build_admin_service(session: AsyncSession) -> AdminService:
+ 32     """Ініціалізує AdminService для автономного CLI-відновлення без HTTP-контексту."""
+ 33     return AdminService(
+ 34         session=session,
+ 35         audit_repo=AuditLogRepository(session),
+ 36         backup_repo=SystemBackupRepository(session),
+ 37         tariff_repo=TariffRepository(session),
+ 38         line_repo=PowerLineRepository(session),
+ 39         budget_repo=BudgetRepository(session),
+ 40         telemetry_repo=TelemetryRepository(session),
+ 41     )
+ 42 
+ 43 
+ 44 async def restore_database_from_file(
+ 45     file_path: Path,
+ 46     expected_sha256: str | None = None,
+ 47     dry_run: bool = False,
+ 48     session: AsyncSession | None = None,
+ 49 ) -> dict[str, Any]:
+ 50     """Виконує початкове відновлення БД із JSON-файлу резервної копії."""
+ 51     if session is not None:
+ 52         service = build_admin_service(session)
+ 53         return await service.restore_from_file(
+ 54             file_path=file_path, expected_sha256=expected_sha256, dry_run=dry_run
+ 55         )
+ 56 
+ 57     async with async_session_maker() as owned_session:
+ 58         try:
+ 59             service = build_admin_service(owned_session)
+ 60             result = await service.restore_from_file(
+ 61                 file_path=file_path, expected_sha256=expected_sha256, dry_run=dry_run
+ 62             )
+ 63             await owned_session.commit()
+ 64             return result
+ 65         except Exception:
+ 66             await owned_session.rollback()
+ 67             raise
+ 68 
+ 69 
+ 70 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+ 71     parser = argparse.ArgumentParser(
+ 72         prog="python -m app.cli.restore_backup",
+ 73         description="Початкове відновлення БД EnergyMonitor із JSON-файлу резервної копії.",
+ 74     )
+ 75     parser.add_argument(
+ 76         "--file",
+ 77         required=True,
+ 78         type=Path,
+ 79         help="Шлях до JSON-файлу резервної копії (*.dump.json).",
+ 80     )
+ 81     parser.add_argument(
+ 82         "--sha256",
+ 83         default=None,
+ 84         help="Очікувана контрольна сума SHA-256 файлу резервної копії (опціонально).",
+ 85     )
+ 86     parser.add_argument(
+ 87         "--dry-run",
+ 88         action="store_true",
+ 89         help="Лише перевірити цілісність файлу без внесення змін у БД.",
+ 90     )
+ 91     return parser.parse_args(argv)
+ 92 
+ 93 
+ 94 def main(argv: list[str] | None = None) -> int:
+ 95     args = parse_args(argv)
+ 96     result = asyncio.run(
+ 97         restore_database_from_file(
+ 98             file_path=args.file,
+ 99             expected_sha256=args.sha256,
+100             dry_run=args.dry_run,
+101         )
+102     )
+103     print(json.dumps(result, indent=2, ensure_ascii=False))
+104     return 0
+105 
+106 
+107 if __name__ == "__main__":
+108     raise SystemExit(main())
 
 ДОДАТОК В
 Програмний код модульного та інтеграційного тестування серверної частини
@@ -3047,541 +3192,851 @@ GET | /api/v1/admin/gdpr/export | Повне вивантаження персо
 Лістинг В.2 – Комплексний інтеграційний тест БД та REST API (backend/tests/test_energy_monitor_api.py)
   1 """Комплексне функціональне тестування БД та REST API системи EnergyMonitor (ЛР №2)."""
   2 
-  3 import uuid
-  4 from datetime import UTC, datetime, timedelta
-  5 from decimal import Decimal
-  6 
-  7 import pytest
-  8 from httpx import AsyncClient
-  9 from sqlalchemy import update
- 10 
- 11 from app.modules.users.enums import UserRole
- 12 from app.modules.users.models import User
- 13 from tests.conftest import TestSessionLocal
- 14 
- 15 
- 16 @pytest.mark.asyncio
- 17 async def test_health_check(async_client: AsyncClient) -> None:
- 18     """Перевірка доступності сервера та з'єднання з БД."""
- 19     resp = await async_client.get("/api/v1/health")
- 20     assert resp.status_code == 200
- 21     body = resp.json()
- 22     assert body["status"] == "healthy"
- 23     assert body["database"] == "connected"
- 24 
- 25 
- 26 @pytest.mark.asyncio
- 27 async def test_full_energy_monitor_workflow(async_client: AsyncClient) -> None:
- 28     """Наскрізний тест: реєстрація -> тариф -> лінія ESP32 -> бюджет -> телеметрія -> аномалії -> LLM."""
- 29     suffix = uuid.uuid4().hex[:8]
- 30     # 1. Реєстрація користувача
- 31     reg_resp = await async_client.post(
- 32         "/api/v1/auth/register",
- 33         json={
- 34             "email": f"anton.shykitka.{suffix}@nure.ua",
- 35             "password": "StrongPassword123!",
- 36             "first_name": "Антон",
- 37             "last_name": "Шикітка",
- 38             "locale": "uk",
- 39             "timezone": "Europe/Kyiv",
- 40         },
- 41     )
- 42     assert reg_resp.status_code == 201
- 43     token = reg_resp.json()["access_token"]
- 44     headers = {"Authorization": f"Bearer {token}"}
- 45 
- 46     # 2. Створення двозонного тарифу «День/Ніч»
- 47     tariff_resp = await async_client.post(
- 48         "/api/v1/tariffs",
- 49         headers=headers,
- 50         json={
- 51             "name": "Двозонний тариф (День/Ніч)",
- 52             "currency": "UAH",
- 53             "day_rate_per_kwh": "4.3200",
- 54             "night_multiplier": "0.5000",
- 55             "night_start_time": "23:00:00",
- 56             "night_end_time": "07:00:00",
- 57             "is_two_zone": True,
- 58             "is_default": True,
- 59         },
- 60     )
- 61     assert tariff_resp.status_code == 201
- 62     tariff_id = tariff_resp.json()["id"]
- 63 
- 64     # 3. Створення лінії живлення та реєстрація датчика ESP32
- 65     line_resp = await async_client.post(
- 66         "/api/v1/lines",
- 67         headers=headers,
- 68         json={
- 69             "name": "Головний ввід квартири",
- 70             "description": "Щиток DIN-рейка, ESP32 + SCT-013",
- 71             "device_uid": f"ESP32-{suffix.upper()}",
- 72             "tariff_id": tariff_id,
- 73             "nominal_voltage": "230.00",
- 74             "max_current_limit": "25.00",
- 75             "spike_threshold_watts": "800.00",
- 76             "sampling_interval_sec": 5,
- 77         },
- 78     )
- 79     assert line_resp.status_code == 201
- 80     line_data = line_resp.json()
- 81     line_id = line_data["id"]
- 82     device_token = line_data["device_api_token"]
- 83     assert device_token.startswith("em_iot_")
- 84 
- 85     # 4. Встановлення місячного бюджету на листопад 2026
- 86     budget_resp = await async_client.post(
- 87         "/api/v1/budgets",
- 88         headers=headers,
- 89         json={
- 90             "power_line_id": line_id,
- 91             "year": 2026,
- 92             "month": 11,
- 93             "limit_amount": "1500.00",
- 94             "warn_threshold_pct": "80.00",
- 95         },
- 96     )
- 97     assert budget_resp.status_code == 201
- 98     budget_id = budget_resp.json()["id"]
- 99 
-100     # 5. Відправка пакета телеметрії від ESP32 за X-Device-Token (включно зі стрибком потужності та пропуском часу)
-101     ingest_resp = await async_client.post(
-102         "/api/v1/telemetry/ingest",
-103         headers={"X-Device-Token": device_token},
-104         json={
-105             "samples": [
-106                 {
-107                     "recorded_at": "2026-11-05T21:00:00Z",
-108                     "voltage_rms": "229.50",
-109                     "current_rms": "1.500",
-110                     "power_factor": "0.980",
-111                     "is_buffered": False,
-112                 },
+  3 import json
+  4 import uuid
+  5 from datetime import UTC, datetime, timedelta
+  6 from decimal import Decimal
+  7 from pathlib import Path
+  8 
+  9 import pytest
+ 10 from httpx import AsyncClient
+ 11 from sqlalchemy import delete, insert, select, update
+ 12 
+ 13 from app.cli.restore_backup import restore_database_from_file
+ 14 from app.core.config import settings
+ 15 from app.modules.anomalies.models import AnomalyEvent
+ 16 from app.modules.notifications.models import Notification
+ 17 from app.modules.telemetry.models import TelemetryReading
+ 18 from app.modules.users.enums import UserRole
+ 19 from app.modules.users.models import User
+ 20 from tests.conftest import TestSessionLocal
+ 21 
+ 22 
+ 23 @pytest.mark.asyncio
+ 24 async def test_health_check(async_client: AsyncClient) -> None:
+ 25     """Перевірка доступності сервера та з'єднання з БД."""
+ 26     resp = await async_client.get("/api/v1/health")
+ 27     assert resp.status_code == 200
+ 28     body = resp.json()
+ 29     assert body["status"] == "healthy"
+ 30     assert body["database"] == "connected"
+ 31 
+ 32 
+ 33 @pytest.mark.asyncio
+ 34 async def test_full_energy_monitor_workflow(async_client: AsyncClient) -> None:
+ 35     """Наскрізний тест: реєстрація -> тариф -> лінія ESP32 -> бюджет -> телеметрія -> аномалії -> LLM."""
+ 36     suffix = uuid.uuid4().hex[:8]
+ 37     # 1. Реєстрація користувача
+ 38     reg_resp = await async_client.post(
+ 39         "/api/v1/auth/register",
+ 40         json={
+ 41             "email": f"anton.shykitka.{suffix}@nure.ua",
+ 42             "password": "StrongPassword123!",
+ 43             "first_name": "Антон",
+ 44             "last_name": "Шикітка",
+ 45             "locale": "uk",
+ 46             "timezone": "Europe/Kyiv",
+ 47         },
+ 48     )
+ 49     assert reg_resp.status_code == 201
+ 50     token = reg_resp.json()["access_token"]
+ 51     headers = {"Authorization": f"Bearer {token}"}
+ 52 
+ 53     # 2. Створення двозонного тарифу «День/Ніч»
+ 54     tariff_resp = await async_client.post(
+ 55         "/api/v1/tariffs",
+ 56         headers=headers,
+ 57         json={
+ 58             "name": "Двозонний тариф (День/Ніч)",
+ 59             "currency": "UAH",
+ 60             "day_rate_per_kwh": "4.3200",
+ 61             "night_multiplier": "0.5000",
+ 62             "night_start_time": "23:00:00",
+ 63             "night_end_time": "07:00:00",
+ 64             "is_two_zone": True,
+ 65             "is_default": True,
+ 66         },
+ 67     )
+ 68     assert tariff_resp.status_code == 201
+ 69     tariff_id = tariff_resp.json()["id"]
+ 70 
+ 71     # 3. Створення лінії живлення та реєстрація датчика ESP32
+ 72     line_resp = await async_client.post(
+ 73         "/api/v1/lines",
+ 74         headers=headers,
+ 75         json={
+ 76             "name": "Головний ввід квартири",
+ 77             "description": "Щиток DIN-рейка, ESP32 + SCT-013",
+ 78             "device_uid": f"ESP32-{suffix.upper()}",
+ 79             "tariff_id": tariff_id,
+ 80             "nominal_voltage": "230.00",
+ 81             "max_current_limit": "25.00",
+ 82             "spike_threshold_watts": "800.00",
+ 83             "sampling_interval_sec": 5,
+ 84         },
+ 85     )
+ 86     assert line_resp.status_code == 201
+ 87     line_data = line_resp.json()
+ 88     line_id = line_data["id"]
+ 89     device_token = line_data["device_api_token"]
+ 90     assert device_token.startswith("em_iot_")
+ 91 
+ 92     # 4. Встановлення місячного бюджету на листопад 2026
+ 93     budget_resp = await async_client.post(
+ 94         "/api/v1/budgets",
+ 95         headers=headers,
+ 96         json={
+ 97             "power_line_id": line_id,
+ 98             "year": 2026,
+ 99             "month": 11,
+100             "limit_amount": "1500.00",
+101             "warn_threshold_pct": "80.00",
+102         },
+103     )
+104     assert budget_resp.status_code == 201
+105     budget_id = budget_resp.json()["id"]
+106 
+107     # 5. Відправка пакета телеметрії від ESP32 за X-Device-Token (включно зі стрибком потужності та пропуском часу)
+108     ingest_resp = await async_client.post(
+109         "/api/v1/telemetry/ingest",
+110         headers={"X-Device-Token": device_token},
+111         json={
+112             "samples": [
 113                 {
-114                     "recorded_at": "2026-11-05T21:00:05Z",
-115                     "voltage_rms": "228.10",
-116                     "current_rms": "10.800",
-117                     "power_factor": "0.990",
+114                     "recorded_at": "2026-11-05T21:00:00Z",
+115                     "voltage_rms": "229.50",
+116                     "current_rms": "1.500",
+117                     "power_factor": "0.980",
 118                     "is_buffered": False,
 119                 },
 120                 {
-121                     "recorded_at": "2026-11-05T21:00:30Z",
-122                     "voltage_rms": "230.00",
-123                     "current_rms": "2.100",
-124                     "power_factor": "0.980",
-125                     "is_buffered": True,
+121                     "recorded_at": "2026-11-05T21:00:05Z",
+122                     "voltage_rms": "228.10",
+123                     "current_rms": "10.800",
+124                     "power_factor": "0.990",
+125                     "is_buffered": False,
 126                 },
-127             ]
-128         },
-129     )
-130     assert ingest_resp.status_code == 201
-131     ingest_data = ingest_resp.json()
-132     assert ingest_data["ingested_count"] == 3
-133     assert ingest_data["interpolated_gaps_count"] == 1
-134     assert ingest_data["anomalies_detected_count"] >= 2
-135 
-136     # 6. Отримання агрегованої статистики споживання
-137     summary_resp = await async_client.get(
-138         "/api/v1/telemetry/summary",
-139         headers=headers,
-140         params={"power_line_id": line_id},
-141     )
-142     assert summary_resp.status_code == 200
-143     summary = summary_resp.json()
-144     assert summary["total_readings"] == 4
-145     assert summary["interpolated_readings"] == 1
-146     assert summary["buffered_readings"] == 1
-147 
-148     # 7. Перевірка оновлення місячного бюджету
-149     budget_check = await async_client.get(
-150         f"/api/v1/budgets/{budget_id}", headers=headers
-151     )
-152     assert budget_check.status_code == 200
-153     assert float(budget_check.json()["consumed_kwh"]) > 0
+127                 {
+128                     "recorded_at": "2026-11-05T21:00:30Z",
+129                     "voltage_rms": "230.00",
+130                     "current_rms": "2.100",
+131                     "power_factor": "0.980",
+132                     "is_buffered": True,
+133                 },
+134             ]
+135         },
+136     )
+137     assert ingest_resp.status_code == 201
+138     ingest_data = ingest_resp.json()
+139     assert ingest_data["ingested_count"] == 3
+140     assert ingest_data["interpolated_gaps_count"] == 1
+141     assert ingest_data["anomalies_detected_count"] >= 2
+142 
+143     # 6. Отримання агрегованої статистики споживання
+144     summary_resp = await async_client.get(
+145         "/api/v1/telemetry/summary",
+146         headers=headers,
+147         params={"power_line_id": line_id},
+148     )
+149     assert summary_resp.status_code == 200
+150     summary = summary_resp.json()
+151     assert summary["total_readings"] == 4
+152     assert summary["interpolated_readings"] == 1
+153     assert summary["buffered_readings"] == 1
 154 
-155     # 8. Перевірка зафіксованих аномалій, маркування приладу та генерація пояснення від LLM
-156     anom_resp = await async_client.get(
-157         "/api/v1/anomalies",
-158         headers=headers,
-159         params={"power_line_id": line_id},
-160     )
-161     assert anom_resp.status_code == 200
-162     anomalies = anom_resp.json()
-163     assert len(anomalies) >= 2
-164     spike_anomaly = next(a for a in anomalies if a["anomaly_type"] == "POWER_SPIKE")
-165     anomaly_id = spike_anomaly["id"]
-166 
-167     label_resp = await async_client.patch(
-168         f"/api/v1/anomalies/{anomaly_id}/label",
-169         headers=headers,
-170         json={"user_appliance_label": "Бойлер 2.2 кВт", "is_acknowledged": True},
-171     )
-172     assert label_resp.status_code == 200
-173     assert label_resp.json()["user_appliance_label"] == "Бойлер 2.2 кВт"
-174 
-175     explain_resp = await async_client.post(
-176         f"/api/v1/anomalies/{anomaly_id}/explain",
-177         headers=headers,
-178         json={"locale": "uk"},
-179     )
-180     assert explain_resp.status_code == 200
-181     assert "ΔP =" in explain_resp.json()["llm_explanation"]
-182 
-183     # 9. Збереження та повторне програвання профілю навантаження
-184     profile_resp = await async_client.post(
-185         "/api/v1/telemetry/profiles",
-186         headers=headers,
-187         json={
-188             "power_line_id": line_id,
-189             "name": "Вечірній та нічний профіль бойлера",
-190             "readings_payload": [
-191                 {"hour": 19, "active_power": 2000, "duration_sec": 3600},
-192                 {"hour": 2, "active_power": 2000, "duration_sec": 3600},
-193             ],
-194         },
-195     )
-196     assert profile_resp.status_code == 201
-197     profile_id = profile_resp.json()["id"]
-198 
-199     replay_resp = await async_client.post(
-200         f"/api/v1/telemetry/profiles/{profile_id}/replay",
-201         headers=headers,
-202         json={"tariff_id": tariff_id},
-203     )
-204     assert replay_resp.status_code == 200
-205     replay_data = replay_resp.json()
-206     assert float(replay_data["total_energy_kwh"]) == 4.0
-207     assert float(replay_data["day_energy_kwh"]) == 2.0
-208     assert float(replay_data["night_energy_kwh"]) == 2.0
-209     # 2 кВт·год * 4.32 + 2 кВт·год * 2.16 = 8.64 + 4.32 = 12.96 грн
-210     assert float(replay_data["simulated_total_cost"]) == 12.96
-211 
-212     # 10. Реєстрація push-токена мобільного клієнта (FCM/APNs) та перевірка сповіщень
-213     push_resp = await async_client.post(
-214         "/api/v1/notifications/push-tokens",
-215         headers=headers,
-216         json={
-217             "platform": "ANDROID",
-218             "device_token": f"fcm_test_token_{suffix}_1234567890abcdef",
-219             "device_name": "Pixel 8 Pro",
-220         },
-221     )
-222     assert push_resp.status_code == 201
-223     assert push_resp.json()["platform"] == "ANDROID"
-224 
-225     # 11. Перевірка розширеної бізнес-логіки ЛР №3: агрегація, оптимізація тарифу, LLM-інсайт та сповіщення
-226     agg_resp = await async_client.get(
-227         "/api/v1/telemetry/aggregated",
-228         headers=headers,
-229         params={"power_line_id": line_id, "granularity": "hour"},
-230     )
-231     assert agg_resp.status_code == 200
-232     assert len(agg_resp.json()["buckets"]) >= 1
-233 
-234     opt_resp = await async_client.get(
-235         "/api/v1/telemetry/tariff-optimization",
-236         headers=headers,
-237         params={"power_line_id": line_id, "shift_percent": "30"},
-238     )
-239     assert opt_resp.status_code == 200
-240     assert "recommendation" in opt_resp.json()
-241 
-242     insight_resp = await async_client.post(
-243         "/api/v1/anomalies/consumption-insight",
-244         headers=headers,
-245         json={"power_line_id": line_id, "locale": "uk"},
-246     )
-247     assert insight_resp.status_code == 200
-248     assert insight_resp.json()["source"] in {"llm", "heuristic"}
-249     assert "LE-2" in insight_resp.json()["disclaimer"]
-250 
-251     # Автоматичні сповіщення про стрибок потужності мають з'явитися після ingest
-252     notif_resp = await async_client.get("/api/v1/notifications", headers=headers)
-253     assert notif_resp.status_code == 200
-254     assert len(notif_resp.json()) >= 1
-255 
-256     # 12. Експорт конфігурації з перевіркою контрольної суми SHA-256, CSV-звіт та GDPR-експорт
-257     export_resp = await async_client.get("/api/v1/admin/export", headers=headers)
-258     assert export_resp.status_code == 200
-259     assert len(export_resp.json()["checksum_sha256"]) == 64
-260 
-261     csv_resp = await async_client.get(
-262         "/api/v1/admin/reports/csv",
-263         headers=headers,
-264         params={"power_line_id": line_id},
-265     )
-266     assert csv_resp.status_code == 200
-267     assert "text/csv" in csv_resp.headers["content-type"]
-268     assert "timestamp_utc" in csv_resp.text
-269 
-270     gdpr_resp = await async_client.get("/api/v1/admin/gdpr/export", headers=headers)
-271     assert gdpr_resp.status_code == 200
-272     assert gdpr_resp.json()["profile"]["email"].startswith("anton.shykitka.")
-273     assert len(gdpr_resp.json()["checksum_sha256"]) == 64
-274 
-275 
-276 @pytest.mark.asyncio
-277 async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
-278     async_client: AsyncClient,
-279 ) -> None:
-280     """Регресійний тест зауважень ЛР №3: 500 Вт × 5 с × 720 = 2.16 грн, обов'язковий SHA-256 імпорту та повний restore."""
-281     suffix = uuid.uuid4().hex[:8]
-282     email = f"admin.verify.{suffix}@nure.ua"
-283 
-284     reg_resp = await async_client.post(
-285         "/api/v1/auth/register",
-286         json={
-287             "email": email,
-288             "password": "StrongPassword123!",
-289             "first_name": "Адмін",
-290             "last_name": "Тест",
-291             "locale": "uk",
-292             "timezone": "Europe/Kyiv",
-293         },
-294     )
-295     assert reg_resp.status_code == 201
-296     token = reg_resp.json()["access_token"]
-297     headers = {"Authorization": f"Bearer {token}"}
-298 
-299     # Підвищуємо тестового користувача до адміністратора для перевірки backup/restore
-300     async with TestSessionLocal() as session:
-301         await session.execute(
-302             update(User)
-303             .where(User.email == email)
-304             .values(role=UserRole.ADMIN, is_superuser=True)
-305         )
-306         await session.commit()
-307 
-308     tariff_resp = await async_client.post(
-309         "/api/v1/tariffs",
-310         headers=headers,
-311         json={
-312             "name": "Тестовий тариф 4.32",
-313             "currency": "UAH",
-314             "day_rate_per_kwh": "4.3200",
-315             "night_multiplier": "0.5000",
-316             "night_start_time": "23:00:00",
-317             "night_end_time": "07:00:00",
-318             "is_two_zone": True,
-319             "is_default": True,
-320         },
-321     )
-322     assert tariff_resp.status_code == 201
-323     tariff_id = tariff_resp.json()["id"]
-324 
-325     line_resp = await async_client.post(
-326         "/api/v1/lines",
-327         headers=headers,
-328         json={
-329             "name": "Лінія 500 Вт",
-330             "device_uid": f"ESP32-RND-{suffix.upper()}",
-331             "tariff_id": tariff_id,
-332             "nominal_voltage": "230.00",
-333             "max_current_limit": "25.00",
-334             "spike_threshold_watts": "1500.00",
-335             "sampling_interval_sec": 5,
-336         },
-337     )
-338     assert line_resp.status_code == 201
-339     line_id = line_resp.json()["id"]
-340     device_token = line_resp.json()["device_api_token"]
-341 
-342     budget_resp = await async_client.post(
-343         "/api/v1/budgets",
-344         headers=headers,
-345         json={
-346             "power_line_id": line_id,
-347             "year": 2026,
-348             "month": 11,
-349             "limit_amount": "100.00",
-350             "warn_threshold_pct": "80.00",
-351         },
-352     )
-353     assert budget_resp.status_code == 201
-354     budget_id = budget_resp.json()["id"]
-355 
-356     # 1. Навантаження 500 Вт із кроком 5 с протягом 1 години (720 відліків = 2 пакети по 360)
-357     # 10:00..11:00 UTC = 12:00..13:00 Europe/Kyiv (денна зона 4.32 грн/кВт·год)
-358     base_ts = datetime(2026, 11, 10, 10, 0, 0, tzinfo=UTC)
-359     for batch_idx in range(2):
-360         samples = [
-361             {
-362                 "recorded_at": (
-363                     base_ts + timedelta(seconds=5 * (batch_idx * 360 + i))
-364                 ).isoformat(),
-365                 "voltage_rms": "230.00",
-366                 "current_rms": "2.174",
-367                 "active_power": "500.00",
-368                 "power_factor": "1.000",
-369                 "is_buffered": False,
-370             }
-371             for i in range(360)
-372         ]
-373         ing = await async_client.post(
-374             "/api/v1/telemetry/ingest",
-375             headers={"X-Device-Token": device_token},
-376             json={"samples": samples},
-377         )
-378         assert ing.status_code == 201
-379 
-380     # Очікуємо рівно 2.16 грн (а не 0.00 грн!)
-381     budget_after = await async_client.get(
-382         f"/api/v1/budgets/{budget_id}", headers=headers
-383     )
-384     assert budget_after.status_code == 200
-385     assert Decimal(budget_after.json()["accumulated_cost"]) == Decimal("2.16")
+155     # 7. Перевірка оновлення місячного бюджету
+156     budget_check = await async_client.get(
+157         f"/api/v1/budgets/{budget_id}", headers=headers
+158     )
+159     assert budget_check.status_code == 200
+160     assert float(budget_check.json()["consumed_kwh"]) > 0
+161 
+162     # 8. Перевірка зафіксованих аномалій, маркування приладу та генерація пояснення від LLM
+163     anom_resp = await async_client.get(
+164         "/api/v1/anomalies",
+165         headers=headers,
+166         params={"power_line_id": line_id},
+167     )
+168     assert anom_resp.status_code == 200
+169     anomalies = anom_resp.json()
+170     assert len(anomalies) >= 2
+171     spike_anomaly = next(a for a in anomalies if a["anomaly_type"] == "POWER_SPIKE")
+172     anomaly_id = spike_anomaly["id"]
+173 
+174     label_resp = await async_client.patch(
+175         f"/api/v1/anomalies/{anomaly_id}/label",
+176         headers=headers,
+177         json={"user_appliance_label": "Бойлер 2.2 кВт", "is_acknowledged": True},
+178     )
+179     assert label_resp.status_code == 200
+180     assert label_resp.json()["user_appliance_label"] == "Бойлер 2.2 кВт"
+181 
+182     explain_resp = await async_client.post(
+183         f"/api/v1/anomalies/{anomaly_id}/explain",
+184         headers=headers,
+185         json={"locale": "uk"},
+186     )
+187     assert explain_resp.status_code == 200
+188     assert "ΔP =" in explain_resp.json()["llm_explanation"]
+189 
+190     # 9. Збереження та повторне програвання профілю навантаження
+191     profile_resp = await async_client.post(
+192         "/api/v1/telemetry/profiles",
+193         headers=headers,
+194         json={
+195             "power_line_id": line_id,
+196             "name": "Вечірній та нічний профіль бойлера",
+197             "readings_payload": [
+198                 {"hour": 19, "active_power": 2000, "duration_sec": 3600},
+199                 {"hour": 2, "active_power": 2000, "duration_sec": 3600},
+200             ],
+201         },
+202     )
+203     assert profile_resp.status_code == 201
+204     profile_id = profile_resp.json()["id"]
+205 
+206     replay_resp = await async_client.post(
+207         f"/api/v1/telemetry/profiles/{profile_id}/replay",
+208         headers=headers,
+209         json={"tariff_id": tariff_id},
+210     )
+211     assert replay_resp.status_code == 200
+212     replay_data = replay_resp.json()
+213     assert float(replay_data["total_energy_kwh"]) == 4.0
+214     assert float(replay_data["day_energy_kwh"]) == 2.0
+215     assert float(replay_data["night_energy_kwh"]) == 2.0
+216     # 2 кВт·год * 4.32 + 2 кВт·год * 2.16 = 8.64 + 4.32 = 12.96 грн
+217     assert float(replay_data["simulated_total_cost"]) == 12.96
+218 
+219     # 10. Реєстрація push-токена мобільного клієнта (FCM/APNs) та перевірка сповіщень
+220     push_resp = await async_client.post(
+221         "/api/v1/notifications/push-tokens",
+222         headers=headers,
+223         json={
+224             "platform": "ANDROID",
+225             "device_token": f"fcm_test_token_{suffix}_1234567890abcdef",
+226             "device_name": "Pixel 8 Pro",
+227         },
+228     )
+229     assert push_resp.status_code == 201
+230     assert push_resp.json()["platform"] == "ANDROID"
+231 
+232     # 11. Перевірка розширеної бізнес-логіки ЛР №3: агрегація, оптимізація тарифу, LLM-інсайт та сповіщення
+233     agg_resp = await async_client.get(
+234         "/api/v1/telemetry/aggregated",
+235         headers=headers,
+236         params={"power_line_id": line_id, "granularity": "hour"},
+237     )
+238     assert agg_resp.status_code == 200
+239     assert len(agg_resp.json()["buckets"]) >= 1
+240 
+241     opt_resp = await async_client.get(
+242         "/api/v1/telemetry/tariff-optimization",
+243         headers=headers,
+244         params={"power_line_id": line_id, "shift_percent": "30"},
+245     )
+246     assert opt_resp.status_code == 200
+247     assert "recommendation" in opt_resp.json()
+248 
+249     insight_resp = await async_client.post(
+250         "/api/v1/anomalies/consumption-insight",
+251         headers=headers,
+252         json={"power_line_id": line_id, "locale": "uk"},
+253     )
+254     assert insight_resp.status_code == 200
+255     assert insight_resp.json()["source"] in {"llm", "heuristic"}
+256     assert "LE-2" in insight_resp.json()["disclaimer"]
+257 
+258     # Автоматичні сповіщення про стрибок потужності мають з'явитися після ingest
+259     notif_resp = await async_client.get("/api/v1/notifications", headers=headers)
+260     assert notif_resp.status_code == 200
+261     assert len(notif_resp.json()) >= 1
+262 
+263     # 12. Експорт конфігурації з перевіркою контрольної суми SHA-256, CSV-звіт та GDPR-експорт
+264     export_resp = await async_client.get("/api/v1/admin/export", headers=headers)
+265     assert export_resp.status_code == 200
+266     assert len(export_resp.json()["checksum_sha256"]) == 64
+267 
+268     csv_resp = await async_client.get(
+269         "/api/v1/admin/reports/csv",
+270         headers=headers,
+271         params={"power_line_id": line_id},
+272     )
+273     assert csv_resp.status_code == 200
+274     assert "text/csv" in csv_resp.headers["content-type"]
+275     assert "timestamp_utc" in csv_resp.text
+276 
+277     gdpr_resp = await async_client.get("/api/v1/admin/gdpr/export", headers=headers)
+278     assert gdpr_resp.status_code == 200
+279     assert gdpr_resp.json()["profile"]["email"].startswith("anton.shykitka.")
+280     assert len(gdpr_resp.json()["checksum_sha256"]) == 64
+281 
+282 
+283 @pytest.mark.asyncio
+284 async def test_rounding_500w_5s_and_import_sha256_and_full_backup_restore(
+285     async_client: AsyncClient,
+286 ) -> None:
+287     """Регресійний тест зауважень ЛР №3: 500 Вт × 5 с × 720 = 2.16 грн, обов'язковий SHA-256 імпорту та повний restore."""
+288     suffix = uuid.uuid4().hex[:8]
+289     email = f"admin.verify.{suffix}@nure.ua"
+290 
+291     reg_resp = await async_client.post(
+292         "/api/v1/auth/register",
+293         json={
+294             "email": email,
+295             "password": "StrongPassword123!",
+296             "first_name": "Адмін",
+297             "last_name": "Тест",
+298             "locale": "uk",
+299             "timezone": "Europe/Kyiv",
+300         },
+301     )
+302     assert reg_resp.status_code == 201
+303     token = reg_resp.json()["access_token"]
+304     headers = {"Authorization": f"Bearer {token}"}
+305 
+306     # Підвищуємо тестового користувача до адміністратора для перевірки backup/restore
+307     async with TestSessionLocal() as session:
+308         await session.execute(
+309             update(User)
+310             .where(User.email == email)
+311             .values(role=UserRole.ADMIN, is_superuser=True)
+312         )
+313         await session.commit()
+314 
+315     tariff_resp = await async_client.post(
+316         "/api/v1/tariffs",
+317         headers=headers,
+318         json={
+319             "name": "Тестовий тариф 4.32",
+320             "currency": "UAH",
+321             "day_rate_per_kwh": "4.3200",
+322             "night_multiplier": "0.5000",
+323             "night_start_time": "23:00:00",
+324             "night_end_time": "07:00:00",
+325             "is_two_zone": True,
+326             "is_default": True,
+327         },
+328     )
+329     assert tariff_resp.status_code == 201
+330     tariff_id = tariff_resp.json()["id"]
+331 
+332     line_resp = await async_client.post(
+333         "/api/v1/lines",
+334         headers=headers,
+335         json={
+336             "name": "Лінія 500 Вт",
+337             "device_uid": f"ESP32-RND-{suffix.upper()}",
+338             "tariff_id": tariff_id,
+339             "nominal_voltage": "230.00",
+340             "max_current_limit": "25.00",
+341             "spike_threshold_watts": "1500.00",
+342             "sampling_interval_sec": 5,
+343         },
+344     )
+345     assert line_resp.status_code == 201
+346     line_id = line_resp.json()["id"]
+347     device_token = line_resp.json()["device_api_token"]
+348 
+349     budget_resp = await async_client.post(
+350         "/api/v1/budgets",
+351         headers=headers,
+352         json={
+353             "power_line_id": line_id,
+354             "year": 2026,
+355             "month": 11,
+356             "limit_amount": "100.00",
+357             "warn_threshold_pct": "80.00",
+358         },
+359     )
+360     assert budget_resp.status_code == 201
+361     budget_id = budget_resp.json()["id"]
+362 
+363     # 1. Навантаження 500 Вт із кроком 5 с протягом 1 години (720 відліків = 2 пакети по 360)
+364     # 10:00..11:00 UTC = 12:00..13:00 Europe/Kyiv (денна зона 4.32 грн/кВт·год)
+365     base_ts = datetime(2026, 11, 10, 10, 0, 0, tzinfo=UTC)
+366     for batch_idx in range(2):
+367         samples = [
+368             {
+369                 "recorded_at": (
+370                     base_ts + timedelta(seconds=5 * (batch_idx * 360 + i))
+371                 ).isoformat(),
+372                 "voltage_rms": "230.00",
+373                 "current_rms": "2.174",
+374                 "active_power": "500.00",
+375                 "power_factor": "1.000",
+376                 "is_buffered": False,
+377             }
+378             for i in range(360)
+379         ]
+380         ing = await async_client.post(
+381             "/api/v1/telemetry/ingest",
+382             headers={"X-Device-Token": device_token},
+383             json={"samples": samples},
+384         )
+385         assert ing.status_code == 201
 386 
-387     summary_after = await async_client.get(
-388         "/api/v1/telemetry/summary",
-389         headers=headers,
-390         params={"power_line_id": line_id},
-391     )
-392     assert summary_after.status_code == 200
-393     assert summary_after.json()["total_readings"] == 720
-394     assert Decimal(summary_after.json()["total_cost"]) == Decimal("2.16")
-395 
-396     # 2. Перевірка обов'язковості SHA-256 при імпорті
-397     export_resp = await async_client.get("/api/v1/admin/export", headers=headers)
-398     assert export_resp.status_code == 200
-399     bundle = export_resp.json()
-400 
-401     # Без checksum_sha256 -> 422 Unprocessable Entity
-402     bad_no_hash = await async_client.post(
-403         "/api/v1/admin/import",
-404         headers=headers,
-405         json={"tariffs": bundle["tariffs"]},
-406     )
-407     assert bad_no_hash.status_code == 422
-408 
-409     # Зіпсований checksum_sha256 -> 400 Bad Request
-410     bad_wrong_hash = await async_client.post(
-411         "/api/v1/admin/import",
-412         headers=headers,
-413         json={
-414             "tariffs": bundle["tariffs"],
-415             "power_lines": bundle["power_lines"],
-416             "budgets": bundle["budgets"],
-417             "checksum_sha256": "0" * 64,
-418         },
-419     )
-420     assert bad_wrong_hash.status_code == 400
-421 
-422     # Валідний SHA-256 -> 200 OK
-423     ok_import = await async_client.post(
-424         "/api/v1/admin/import",
-425         headers=headers,
-426         json={
-427             "tariffs": bundle["tariffs"],
-428             "power_lines": bundle["power_lines"],
-429             "budgets": bundle["budgets"],
-430             "checksum_sha256": bundle["checksum_sha256"],
-431         },
-432     )
-433     assert ok_import.status_code == 200
-434     assert ok_import.json()["integrity_verified"] is True
-435 
-436     # 3. Повне резервне копіювання -> зміна даних -> повне відновлення (dry_run=False)
-437     bkp_resp = await async_client.post("/api/v1/admin/backups", headers=headers)
-438     assert bkp_resp.status_code == 201
-439     backup_id = bkp_resp.json()["id"]
-440 
-441     verify_resp = await async_client.post(
-442         f"/api/v1/admin/backups/{backup_id}/verify", headers=headers
-443     )
-444     assert verify_resp.status_code == 200
-445     assert verify_resp.json()["status"] == "VERIFIED"
-446 
-447     # Псуємо назву тарифу, видаляємо бюджет та лінію живлення (каскадно з телеметрією)
-448     patch_t = await async_client.patch(
-449         f"/api/v1/tariffs/{tariff_id}",
-450         headers=headers,
-451         json={"name": "ЗІПСОВАНА НАЗВА"},
-452     )
-453     assert patch_t.status_code == 200
-454     del_b = await async_client.delete(f"/api/v1/budgets/{budget_id}", headers=headers)
-455     assert del_b.status_code == 204
-456     del_ln = await async_client.delete(f"/api/v1/lines/{line_id}", headers=headers)
-457     assert del_ln.status_code == 204
-458 
-459     restore_resp = await async_client.post(
-460         f"/api/v1/admin/backups/{backup_id}/restore",
-461         headers=headers,
-462         json={"dry_run": False},
-463     )
-464     assert restore_resp.status_code == 200
-465     restored_counts = restore_resp.json()["restored_records"]
-466     assert restored_counts["users"] >= 1
-467     assert restored_counts["tariffs"] >= 1
-468     assert restored_counts["power_lines"] >= 1
-469     assert restored_counts["budgets"] >= 1
-470     assert restored_counts["telemetry_readings"] >= 720
-471 
-472     # Перевіряємо, що тариф повернув оригінальну назву, а видалений бюджет відновлено
-473     t_restored = await async_client.get(f"/api/v1/tariffs/{tariff_id}", headers=headers)
-474     assert t_restored.status_code == 200
-475     assert t_restored.json()["name"] == "Тестовий тариф 4.32"
-476 
-477     b_restored = await async_client.get(f"/api/v1/budgets/{budget_id}", headers=headers)
-478     assert b_restored.status_code == 200
-479     assert Decimal(b_restored.json()["accumulated_cost"]) == Decimal("2.16")
-480 
-481     # Старий X-Device-Token ESP32 продовжує працювати після відновлення видаленої лінії
-482     after_restore_ts = (base_ts + timedelta(seconds=721 * 5)).isoformat()
-483     ingest_after_restore = await async_client.post(
-484         "/api/v1/telemetry/ingest",
-485         headers={"X-Device-Token": device_token},
-486         json={
-487             "samples": [
-488                 {
-489                     "recorded_at": after_restore_ts,
-490                     "voltage_rms": "220.00",
-491                     "current_rms": "2.273",
-492                     "active_power": "500.00",
-493                     "power_factor": "1.000",
-494                 }
-495             ]
-496         },
-497     )
-498     assert ingest_after_restore.status_code == 201
-499 
-500     # Перевипуск токена пристрою (переприв'язка ESP32) анулює старий і активує новий
-501     regen_resp = await async_client.post(
-502         f"/api/v1/lines/{line_id}/regenerate-token", headers=headers
-503     )
-504     assert regen_resp.status_code == 200
-505     new_device_token = regen_resp.json()["device_api_token"]
-506     assert new_device_token != device_token
-507 
-508     old_tok_resp = await async_client.post(
-509         "/api/v1/telemetry/ingest",
-510         headers={"X-Device-Token": device_token},
-511         json={
-512             "samples": [
-513                 {
-514                     "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
-515                     "voltage_rms": "220.00",
-516                     "current_rms": "2.273",
-517                     "active_power": "500.00",
-518                     "power_factor": "1.000",
-519                 }
-520             ]
-521         },
-522     )
-523     assert old_tok_resp.status_code == 401
-524 
-525     new_tok_resp = await async_client.post(
-526         "/api/v1/telemetry/ingest",
-527         headers={"X-Device-Token": new_device_token},
-528         json={
-529             "samples": [
-530                 {
-531                     "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
-532                     "voltage_rms": "220.00",
-533                     "current_rms": "2.273",
-534                     "active_power": "500.00",
-535                     "power_factor": "1.000",
-536                 }
-537             ]
-538         },
-539     )
-540     assert new_tok_resp.status_code == 201
+387     # Очікуємо рівно 2.16 грн (а не 0.00 грн!)
+388     budget_after = await async_client.get(
+389         f"/api/v1/budgets/{budget_id}", headers=headers
+390     )
+391     assert budget_after.status_code == 200
+392     assert Decimal(budget_after.json()["accumulated_cost"]) == Decimal("2.16")
+393 
+394     summary_after = await async_client.get(
+395         "/api/v1/telemetry/summary",
+396         headers=headers,
+397         params={"power_line_id": line_id},
+398     )
+399     assert summary_after.status_code == 200
+400     assert summary_after.json()["total_readings"] == 720
+401     assert Decimal(summary_after.json()["total_cost"]) == Decimal("2.16")
+402 
+403     # 2. Перевірка обов'язковості SHA-256 при імпорті
+404     export_resp = await async_client.get("/api/v1/admin/export", headers=headers)
+405     assert export_resp.status_code == 200
+406     bundle = export_resp.json()
+407 
+408     # Без checksum_sha256 -> 422 Unprocessable Entity
+409     bad_no_hash = await async_client.post(
+410         "/api/v1/admin/import",
+411         headers=headers,
+412         json={"tariffs": bundle["tariffs"]},
+413     )
+414     assert bad_no_hash.status_code == 422
+415 
+416     # Зіпсований checksum_sha256 -> 400 Bad Request
+417     bad_wrong_hash = await async_client.post(
+418         "/api/v1/admin/import",
+419         headers=headers,
+420         json={
+421             "tariffs": bundle["tariffs"],
+422             "power_lines": bundle["power_lines"],
+423             "budgets": bundle["budgets"],
+424             "checksum_sha256": "0" * 64,
+425         },
+426     )
+427     assert bad_wrong_hash.status_code == 400
+428 
+429     # Валідний SHA-256 -> 200 OK
+430     ok_import = await async_client.post(
+431         "/api/v1/admin/import",
+432         headers=headers,
+433         json={
+434             "tariffs": bundle["tariffs"],
+435             "power_lines": bundle["power_lines"],
+436             "budgets": bundle["budgets"],
+437             "checksum_sha256": bundle["checksum_sha256"],
+438         },
+439     )
+440     assert ok_import.status_code == 200
+441     assert ok_import.json()["integrity_verified"] is True
+442 
+443     # 3. Повне резервне копіювання -> зміна даних -> повне відновлення (dry_run=False)
+444     bkp_resp = await async_client.post("/api/v1/admin/backups", headers=headers)
+445     assert bkp_resp.status_code == 201
+446     backup_id = bkp_resp.json()["id"]
+447 
+448     verify_resp = await async_client.post(
+449         f"/api/v1/admin/backups/{backup_id}/verify", headers=headers
+450     )
+451     assert verify_resp.status_code == 200
+452     assert verify_resp.json()["status"] == "VERIFIED"
+453 
+454     # Псуємо назву тарифу, видаляємо бюджет та лінію живлення (каскадно з телеметрією)
+455     patch_t = await async_client.patch(
+456         f"/api/v1/tariffs/{tariff_id}",
+457         headers=headers,
+458         json={"name": "ЗІПСОВАНА НАЗВА"},
+459     )
+460     assert patch_t.status_code == 200
+461     del_b = await async_client.delete(f"/api/v1/budgets/{budget_id}", headers=headers)
+462     assert del_b.status_code == 204
+463     del_ln = await async_client.delete(f"/api/v1/lines/{line_id}", headers=headers)
+464     assert del_ln.status_code == 204
+465 
+466     restore_resp = await async_client.post(
+467         f"/api/v1/admin/backups/{backup_id}/restore",
+468         headers=headers,
+469         json={"dry_run": False},
+470     )
+471     assert restore_resp.status_code == 200
+472     restored_counts = restore_resp.json()["restored_records"]
+473     assert restored_counts["users"] >= 1
+474     assert restored_counts["tariffs"] >= 1
+475     assert restored_counts["power_lines"] >= 1
+476     assert restored_counts["budgets"] >= 1
+477     assert restored_counts["telemetry_readings"] >= 720
+478 
+479     # Перевіряємо, що тариф повернув оригінальну назву, а видалений бюджет відновлено
+480     t_restored = await async_client.get(f"/api/v1/tariffs/{tariff_id}", headers=headers)
+481     assert t_restored.status_code == 200
+482     assert t_restored.json()["name"] == "Тестовий тариф 4.32"
+483 
+484     b_restored = await async_client.get(f"/api/v1/budgets/{budget_id}", headers=headers)
+485     assert b_restored.status_code == 200
+486     assert Decimal(b_restored.json()["accumulated_cost"]) == Decimal("2.16")
+487 
+488     # Старий X-Device-Token ESP32 продовжує працювати після відновлення видаленої лінії
+489     after_restore_ts = (base_ts + timedelta(seconds=721 * 5)).isoformat()
+490     ingest_after_restore = await async_client.post(
+491         "/api/v1/telemetry/ingest",
+492         headers={"X-Device-Token": device_token},
+493         json={
+494             "samples": [
+495                 {
+496                     "recorded_at": after_restore_ts,
+497                     "voltage_rms": "220.00",
+498                     "current_rms": "2.273",
+499                     "active_power": "500.00",
+500                     "power_factor": "1.000",
+501                 }
+502             ]
+503         },
+504     )
+505     assert ingest_after_restore.status_code == 201
+506 
+507     # Перевипуск токена пристрою (переприв'язка ESP32) анулює старий і активує новий
+508     regen_resp = await async_client.post(
+509         f"/api/v1/lines/{line_id}/regenerate-token", headers=headers
+510     )
+511     assert regen_resp.status_code == 200
+512     new_device_token = regen_resp.json()["device_api_token"]
+513     assert new_device_token != device_token
+514 
+515     old_tok_resp = await async_client.post(
+516         "/api/v1/telemetry/ingest",
+517         headers={"X-Device-Token": device_token},
+518         json={
+519             "samples": [
+520                 {
+521                     "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
+522                     "voltage_rms": "220.00",
+523                     "current_rms": "2.273",
+524                     "active_power": "500.00",
+525                     "power_factor": "1.000",
+526                 }
+527             ]
+528         },
+529     )
+530     assert old_tok_resp.status_code == 401
+531 
+532     new_tok_resp = await async_client.post(
+533         "/api/v1/telemetry/ingest",
+534         headers={"X-Device-Token": new_device_token},
+535         json={
+536             "samples": [
+537                 {
+538                     "recorded_at": (base_ts + timedelta(seconds=722 * 5)).isoformat(),
+539                     "voltage_rms": "220.00",
+540                     "current_rms": "2.273",
+541                     "active_power": "500.00",
+542                     "power_factor": "1.000",
+543                 }
+544             ]
+545         },
+546     )
+547     assert new_tok_resp.status_code == 201
+548 
+549 
+550 @pytest.mark.asyncio
+551 async def test_cli_restore_deleted_user_and_modified_telemetry_anomalies_notifications(
+552     async_client: AsyncClient,
+553 ) -> None:
+554     """Перевіряє: 1) оновлення змінених полів телеметрії/аномалій/сповіщень при restore;
+555     2) CLI-відновлення фактично видаленого користувача напряму з JSON-файлу резервної копії.
+556     """
+557     suffix = uuid.uuid4().hex[:8]
+558     admin_email = f"cli.admin.{suffix}@nure.ua"
+559     victim_email = f"cli.victim.{suffix}@nure.ua"
+560     victim_password = "VictimPassword123!"
+561 
+562     reg_admin = await async_client.post(
+563         "/api/v1/auth/register",
+564         json={
+565             "email": admin_email,
+566             "password": "AdminPassword123!",
+567             "first_name": "Адмін",
+568             "last_name": "Клі",
+569         },
+570     )
+571     assert reg_admin.status_code == 201
+572     admin_headers = {"Authorization": f"Bearer {reg_admin.json()['access_token']}"}
+573     async with TestSessionLocal() as session:
+574         await session.execute(
+575             update(User)
+576             .where(User.email == admin_email)
+577             .values(role=UserRole.ADMIN, is_superuser=True)
+578         )
+579         await session.commit()
+580 
+581     reg_victim = await async_client.post(
+582         "/api/v1/auth/register",
+583         json={
+584             "email": victim_email,
+585             "password": victim_password,
+586             "first_name": "Віктор",
+587             "last_name": "Тестовий",
+588         },
+589     )
+590     assert reg_victim.status_code == 201
+591     victim_headers = {"Authorization": f"Bearer {reg_victim.json()['access_token']}"}
+592     me_resp = await async_client.get("/api/v1/users/me", headers=victim_headers)
+593     assert me_resp.status_code == 200
+594     victim_id = uuid.UUID(me_resp.json()["id"])
+595 
+596     tariff_resp = await async_client.post(
+597         "/api/v1/tariffs",
+598         headers=victim_headers,
+599         json={
+600             "name": "Тариф CLI",
+601             "currency": "UAH",
+602             "day_rate_per_kwh": "4.3200",
+603             "night_multiplier": "0.500",
+604             "night_start_time": "23:00:00",
+605             "night_end_time": "07:00:00",
+606             "is_two_zone": True,
+607             "is_default": True,
+608         },
+609     )
+610     assert tariff_resp.status_code == 201
+611     tariff_id = tariff_resp.json()["id"]
+612 
+613     line_resp = await async_client.post(
+614         "/api/v1/lines",
+615         headers=victim_headers,
+616         json={
+617             "name": "Лінія CLI",
+618             "device_uid": f"ESP32-CLI-{suffix.upper()}",
+619             "tariff_id": tariff_id,
+620             "nominal_voltage": "230.00",
+621             "max_current_limit": "25.00",
+622             "spike_threshold_watts": "500.00",
+623             "sampling_interval_sec": 5,
+624         },
+625     )
+626     assert line_resp.status_code == 201
+627     line_id = uuid.UUID(line_resp.json()["id"])
+628     dev_token = line_resp.json()["device_api_token"]
+629 
+630     # Надсилаємо 2 відліки зі стрибком > 500 Вт -> створюються TelemetryReading, AnomalyEvent і Notification
+631     t0 = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
+632     ing_resp = await async_client.post(
+633         "/api/v1/telemetry/ingest",
+634         headers={"X-Device-Token": dev_token},
+635         json={
+636             "samples": [
+637                 {
+638                     "recorded_at": t0.isoformat(),
+639                     "voltage_rms": "230.00",
+640                     "current_rms": "1.000",
+641                     "active_power": "230.00",
+642                     "power_factor": "1.000",
+643                 },
+644                 {
+645                     "recorded_at": (t0 + timedelta(seconds=5)).isoformat(),
+646                     "voltage_rms": "230.00",
+647                     "current_rms": "8.000",
+648                     "active_power": "1840.00",
+649                     "power_factor": "1.000",
+650                 },
+651             ]
+652         },
+653     )
+654     assert ing_resp.status_code == 201
+655 
+656     # Створюємо резервну копію
+657     bkp_resp = await async_client.post("/api/v1/admin/backups", headers=admin_headers)
+658     assert bkp_resp.status_code == 201
+659     backup_id = bkp_resp.json()["id"]
+660     backup_filename = bkp_resp.json()["filename"]
+661     backup_checksum = bkp_resp.json()["checksum_sha256"]
+662 
+663     # 1. Вручну псуємо поля наявних записів telemetry_readings, anomaly_events та notifications
+664     async with TestSessionLocal() as session:
+665         reading = (
+666             await session.execute(
+667                 select(TelemetryReading)
+668                 .where(TelemetryReading.power_line_id == line_id)
+669                 .order_by(TelemetryReading.recorded_at.desc())
+670             )
+671         ).scalars().first()
+672         assert reading is not None
+673         orig_power = reading.active_power
+674         reading_id = reading.id
+675 
+676         anom = (
+677             await session.execute(
+678                 select(AnomalyEvent).where(AnomalyEvent.power_line_id == line_id)
+679             )
+680         ).scalars().first()
+681         assert anom is not None
+682         orig_delta = anom.delta_power_watts
+683         anom_id = anom.id
+684 
+685         notif = (
+686             await session.execute(
+687                 select(Notification).where(Notification.user_id == victim_id)
+688             )
+689         ).scalars().first()
+690         assert notif is not None
+691         orig_title = notif.title
+692         notif_id = notif.id
+693 
+694         await session.execute(
+695             update(TelemetryReading)
+696             .where(TelemetryReading.id == reading_id)
+697             .values(active_power=Decimal("9999.99"))
+698         )
+699         await session.execute(
+700             update(AnomalyEvent)
+701             .where(AnomalyEvent.id == anom_id)
+702             .values(delta_power_watts=Decimal("1.00"), llm_explanation="CORRUPTED")
+703         )
+704         await session.execute(
+705             update(Notification)
+706             .where(Notification.id == notif_id)
+707             .values(title="CORRUPTED_TITLE", is_read=True)
+708         )
+709         await session.commit()
+710 
+711     # Виконуємо restore_backup -> перевіряємо відновлення змінених полів
+712     restore_resp = await async_client.post(
+713         f"/api/v1/admin/backups/{backup_id}/restore",
+714         headers=admin_headers,
+715         json={"dry_run": False},
+716     )
+717     assert restore_resp.status_code == 200
+718 
+719     async with TestSessionLocal() as session:
+720         r_after = await session.get(TelemetryReading, reading_id)
+721         a_after = await session.get(AnomalyEvent, anom_id)
+722         n_after = await session.get(Notification, notif_id)
+723         assert r_after is not None and r_after.active_power == orig_power
+724         assert a_after is not None and a_after.delta_power_watts == orig_delta
+725         assert a_after.llm_explanation is None
+726         assert n_after is not None and n_after.title == orig_title
+727         assert n_after.is_read is False
+728 
+729     # 2. Фактично видаляємо користувача з БД -> перевіряємо, що логін не працює
+730     async with TestSessionLocal() as session:
+731         await session.execute(delete(User).where(User.id == victim_id))
+732         await session.commit()
+733 
+734     login_deleted = await async_client.post(
+735         "/api/v1/auth/login",
+736         json={"email": victim_email, "password": victim_password},
+737     )
+738     assert login_deleted.status_code == 401
+739 
+740     # Виконуємо автономне CLI-відновлення напряму з JSON-файлу резервної копії
+741     backup_file = Path(settings.BACKUP_DIR) / backup_filename
+742     async with TestSessionLocal() as session:
+743         cli_result = await restore_database_from_file(
+744             file_path=backup_file,
+745             expected_sha256=backup_checksum,
+746             dry_run=False,
+747             session=session,
+748         )
+749         await session.commit()
+750     assert cli_result["restored_records"]["users"] >= 1
+751 
+752     # Відновлений користувач знову може залогінитися своїм паролем
+753     login_restored = await async_client.post(
+754         "/api/v1/auth/login",
+755         json={"email": victim_email, "password": victim_password},
+756     )
+757     assert login_restored.status_code == 200
+758 
+759 
+760 @pytest.mark.asyncio
+761 async def test_telemetry_over_5000_records_summary_csv_and_backup(
+762     async_client: AsyncClient,
+763 ) -> None:
+764     """Перевіряє обробку >5000 записів телеметрії у /summary, CSV-експорті та резервному копіюванні."""
+765     suffix = uuid.uuid4().hex[:8]
+766     email = f"bulk.5050.{suffix}@nure.ua"
+767 
+768     reg = await async_client.post(
+769         "/api/v1/auth/register",
+770         json={
+771             "email": email,
+772             "password": "BulkPassword123!",
+773             "first_name": "Тест",
+774             "last_name": "Масовий",
+775         },
+776     )
+777     assert reg.status_code == 201
+778     headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+779     async with TestSessionLocal() as session:
+780         await session.execute(
+781             update(User)
+782             .where(User.email == email)
+783             .values(role=UserRole.ADMIN, is_superuser=True)
+784         )
+785         await session.commit()
+786 
+787     line_resp = await async_client.post(
+788         "/api/v1/lines",
+789         headers=headers,
+790         json={
+791             "name": "Лінія 5050",
+792             "device_uid": f"ESP32-BULK-{suffix.upper()}",
+793             "nominal_voltage": "230.00",
+794             "max_current_limit": "25.00",
+795             "spike_threshold_watts": "800.00",
+796             "sampling_interval_sec": 5,
+797         },
+798     )
+799     assert line_resp.status_code == 201
+800     line_id = uuid.UUID(line_resp.json()["id"])
+801 
+802     # Масова вставка 5050 записів (>5000) напряму в PostgreSQL
+803     total_rows = 5050
+804     t_start = datetime(2026, 11, 1, 0, 0, 0, tzinfo=UTC)
+805     rows_payload = [
+806         {
+807             "id": uuid.uuid4(),
+808             "power_line_id": line_id,
+809             "recorded_at": t_start + timedelta(seconds=5 * i),
+810             "voltage_rms": Decimal("230.00"),
+811             "current_rms": Decimal("2.174"),
+812             "active_power": Decimal("500.00"),
+813             "power_factor": Decimal("1.000"),
+814             "energy_delta_kwh": Decimal("0.000694"),
+815             "tariff_zone": "DAY",
+816             "cost_delta": Decimal("0.0030"),
+817             "is_buffered": False,
+818             "is_interpolated": False,
+819         }
+820         for i in range(total_rows)
+821     ]
+822     async with TestSessionLocal() as session:
+823         await session.execute(insert(TelemetryReading), rows_payload)
+824         await session.commit()
+825 
+826     # 1. /summary агрегує всі 5050 записів без ліміту 5000
+827     summary_resp = await async_client.get(
+828         "/api/v1/telemetry/summary",
+829         headers=headers,
+830         params={"power_line_id": str(line_id)},
+831     )
+832     assert summary_resp.status_code == 200
+833     assert summary_resp.json()["total_readings"] == total_rows
+834 
+835     # 2. CSV-експорт містить усі 5050 рядків телеметрії (+1 рядок заголовка)
+836     csv_resp = await async_client.get(
+837         "/api/v1/admin/reports/csv",
+838         headers=headers,
+839         params={"power_line_id": str(line_id)},
+840     )
+841     assert csv_resp.status_code == 200
+842     csv_lines = [ln for ln in csv_resp.text.splitlines() if ln.strip()]
+843     assert len(csv_lines) == total_rows + 1
+844 
+845     # 3. Резервне копіювання зберігає всі >= 5050 записів у знімку
+846     bkp_resp = await async_client.post("/api/v1/admin/backups", headers=headers)
+847     assert bkp_resp.status_code == 201
+848     bkp_path = Path(settings.BACKUP_DIR) / bkp_resp.json()["filename"]
+849     snapshot = json.loads(bkp_path.read_text(encoding="utf-8"))
+850     assert snapshot["row_counts"]["telemetry_readings"] >= total_rows
