@@ -24,12 +24,15 @@ constexpr uint32_t kAdcSamplePeriodUs = 200;       // Крок дискрети�
 constexpr double kVoltageToleranceRatio = 0.10;
 constexpr double kCurrentNoiseFloorAmps = 0.05;
 constexpr double kPi = 3.14159265358979323846;
+constexpr int64_t kMinValidEpochUtc = 1700000000;  // Поріг достовірної синхронізації NTP
 
 /**
  * @brief Результат одного циклу обчислень на мікроконтролері ESP32.
  */
 struct EnergyMeasurement {
     int64_t epoch_utc = 0;
+    uint32_t uptime_sec = 0;   // Час відносно запуску пристрою (до синхронізації NTP)
+    bool time_synced = false;  // true лише якщо epoch_utc отримано після NTP
     double voltage_rms = 0.0;
     double current_rms = 0.0;
     double active_power = 0.0;
@@ -142,10 +145,13 @@ public:
         double max_current_limit,
         double nominal_voltage,
         int64_t epoch_utc,
-        std::size_t filter_window = 1
+        std::size_t filter_window = 1,
+        uint32_t uptime_sec = 0
     ) {
         EnergyMeasurement result{};
         result.epoch_utc = epoch_utc;
+        result.uptime_sec = uptime_sec;
+        result.time_synced = (epoch_utc >= kMinValidEpochUtc);
 
         const std::size_t n =
             std::min(raw_voltage_samples.size(), raw_current_samples.size());

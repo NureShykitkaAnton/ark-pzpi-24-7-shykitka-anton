@@ -28,7 +28,6 @@ constexpr int kPinLedBuffer = 4;       // Жовтий LED: у RAM-буфері 
 constexpr int kPinLedAlert = 5;        // Червоний LED: стрибок потужності, перевантаження або напруга
 
 constexpr std::size_t kMaxSyncBatchSize = 10;
-constexpr int64_t kFallbackEpochUtc = 1795996800;  // 2026-11-30T00:00:00Z
 
 energymon::DeviceConfig g_config;
 energymon::RingBuffer<energymon::EnergyMeasurement, energymon::kDefaultRingBufferCapacity>
@@ -38,11 +37,11 @@ double g_previous_active_power = 0.0;
 unsigned long g_last_sample_ms = 0;
 std::string g_serial_input_line;
 
-int64_t getCurrentEpochUtc() {
+int64_t getSyncedEpochUtcOrZero() {
     time_t now = 0;
     time(&now);
-    if (now < 1700000000) {
-        return kFallbackEpochUtc + static_cast<int64_t>(millis() / 1000UL);
+    if (now < energymon::kMinValidEpochUtc) {
+        return 0;  // NTP ще не синхронізовано: зберігаємо uptime_sec до отримання точного UTC
     }
     return static_cast<int64_t>(now);
 }
@@ -138,8 +137,9 @@ energymon::EnergyMeasurement sampleAndCompute() {
         g_config.spike_threshold_watts,
         g_config.max_current_limit,
         g_config.nominal_voltage,
-        getCurrentEpochUtc(),
-        3  // Ковзне середнє з вікном 3 для цифрової фільтрації
+        getSyncedEpochUtcOrZero(),
+        3,  // Ковзне середнє з вікном 3 для цифрової фільтрації
+        static_cast<uint32_t>(millis() / 1000UL)
     );
 }
 
@@ -276,6 +276,14 @@ void loop() {
         case energymon::DeliveryOutcome::BufferedOffline:
             Serial.printf(
                 "[BUF] Офлайн-режим -> запис збережено у RAM-буфер (%u/%u).\n",
+                static_cast<unsigned>(g_ring_buffer.size()),
+                static_cast<unsigned>(g_ring_buffer.capacity())
+            );
+            break;
+        case energymon::DeliveryOutcome::BufferedAwaitingNtp:
+            Serial.printf(
+                "[NTP] Час UTC ще не синхронізовано -> запис збережено з uptime=%u с у RAM-буфер (%u/%u).\n",
+                static_cast<unsigned>(meas.uptime_sec),
                 static_cast<unsigned>(g_ring_buffer.size()),
                 static_cast<unsigned>(g_ring_buffer.capacity())
             );

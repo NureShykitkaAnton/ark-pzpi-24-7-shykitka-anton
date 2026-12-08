@@ -7,8 +7,10 @@
 #ifndef ENERGY_MONITOR_DEVICE_CONFIG_H
 #define ENERGY_MONITOR_DEVICE_CONFIG_H
 
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -101,6 +103,46 @@ struct CliCommandResult {
  */
 class DeviceConfigManager {
 public:
+    /**
+     * @brief Строгий парсинг цілого числа без допущення хвостових символів (відхиляє '10abc').
+     */
+    static bool parseStrictInt(const std::string& raw, int& out_value) {
+        if (raw.empty()) {
+            return false;
+        }
+        try {
+            std::size_t pos = 0;
+            const int val = std::stoi(raw, &pos);
+            if (pos != raw.size()) {
+                return false;
+            }
+            out_value = val;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    /**
+     * @brief Строгий парсинг дійсного числа без хвостових символів (відхиляє '1.2xyz', NaN/Inf).
+     */
+    static bool parseStrictDouble(const std::string& raw, double& out_value) {
+        if (raw.empty()) {
+            return false;
+        }
+        try {
+            std::size_t pos = 0;
+            const double val = std::stod(raw, &pos);
+            if (pos != raw.size() || !std::isfinite(val)) {
+                return false;
+            }
+            out_value = val;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     static std::string maskToken(const std::string& token) {
         if (token.size() <= 10) {
             return "***";
@@ -211,45 +253,42 @@ public:
                 return {true, true, false, false, false, "Оновлено X-Device-Token: " + maskToken(cfg.device_api_token)};
             }
             if (key == "interval") {
-                try {
-                    const int sec = std::stoi(tokens[2]);
-                    if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
-                        return {false, false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
-                    }
-                    cfg.sampling_interval_sec = sec;
-                    return {true, true, false, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
-                } catch (...) {
+                int sec = 0;
+                if (!parseStrictInt(tokens[2], sec)) {
                     return {false, false, false, false, false, "Помилка: некоректне ціле число для інтервалу."};
                 }
+                if (sec < kMinSamplingIntervalSec || sec > kMaxSamplingIntervalSec) {
+                    return {false, false, false, false, false, "Помилка: інтервал має бути від 1 до 60 сек."};
+                }
+                cfg.sampling_interval_sec = sec;
+                return {true, true, false, false, false, "Оновлено інтервал опитування: " + std::to_string(sec) + " с."};
             }
             if (key == "cal" && tokens.size() >= 4) {
-                try {
-                    const double v_cal = std::stod(tokens[2]);
-                    const double i_cal = std::stod(tokens[3]);
-                    if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
-                        i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
-                        return {false, false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
-                    }
-                    cfg.voltage_calibration = v_cal;
-                    cfg.current_calibration = i_cal;
-                    return {true, true, false, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
-                } catch (...) {
+                double v_cal = 0.0;
+                double i_cal = 0.0;
+                if (!parseStrictDouble(tokens[2], v_cal) || !parseStrictDouble(tokens[3], i_cal)) {
                     return {false, false, false, false, false, "Помилка: некоректні числа для калібрування."};
                 }
+                if (v_cal < kMinCalibrationFactor || v_cal > kMaxCalibrationFactor ||
+                    i_cal < kMinCalibrationFactor || i_cal > kMaxCalibrationFactor) {
+                    return {false, false, false, false, false, "Помилка: коефіцієнти калібрування поза допустимим діапазоном."};
+                }
+                cfg.voltage_calibration = v_cal;
+                cfg.current_calibration = i_cal;
+                return {true, true, false, false, false, "Оновлено калібрувальні коефіцієнти U та I."};
             }
             if (key == "limits" && tokens.size() >= 4) {
-                try {
-                    const double i_max = std::stod(tokens[2]);
-                    const double spike_w = std::stod(tokens[3]);
-                    if (i_max <= 0.0 || spike_w <= 0.0) {
-                        return {false, false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
-                    }
-                    cfg.max_current_limit = i_max;
-                    cfg.spike_threshold_watts = spike_w;
-                    return {true, true, false, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
-                } catch (...) {
+                double i_max = 0.0;
+                double spike_w = 0.0;
+                if (!parseStrictDouble(tokens[2], i_max) || !parseStrictDouble(tokens[3], spike_w)) {
                     return {false, false, false, false, false, "Помилка: некоректні числа для лімітів."};
                 }
+                if (i_max <= 0.0 || spike_w <= 0.0) {
+                    return {false, false, false, false, false, "Помилка: ліміти мають бути додатними числами."};
+                }
+                cfg.max_current_limit = i_max;
+                cfg.spike_threshold_watts = spike_w;
+                return {true, true, false, false, false, "Оновлено граничні пороги струму та стрибка потужності."};
             }
             if (key == "mode") {
                 if (tokens[2] == "hw") {
@@ -265,6 +304,89 @@ public:
         }
 
         return {false, false, false, false, false, "Невідома команда. Введіть 'help' для перегляду списку команд."};
+    }
+
+    /**
+     * @brief Експортує параметри конфігурації у словник ключ-значення (еквівалент NVS-сховища для тестів).
+     */
+    static std::map<std::string, std::string> saveToKeyValueStore(const DeviceConfig& cfg) {
+        return {
+            {"uid", cfg.device_uid},
+            {"ssid", cfg.wifi_ssid},
+            {"pass", cfg.wifi_password},
+            {"url", cfg.api_endpoint},
+            {"token", cfg.device_api_token},
+            {"interval", std::to_string(cfg.sampling_interval_sec)},
+            {"nom_v", std::to_string(cfg.nominal_voltage)},
+            {"max_i", std::to_string(cfg.max_current_limit)},
+            {"spike_w", std::to_string(cfg.spike_threshold_watts)},
+            {"v_cal", std::to_string(cfg.voltage_calibration)},
+            {"i_cal", std::to_string(cfg.current_calibration)},
+            {"sim_mode", cfg.simulation_mode ? "1" : "0"},
+        };
+    }
+
+    /**
+     * @brief Завантажує збережені параметри конфігурації зі словника (симуляція перезапуску пристрою).
+     */
+    static void loadFromKeyValueStore(
+        DeviceConfig& cfg, const std::map<std::string, std::string>& store
+    ) {
+        auto get_str = [&](const std::string& k, std::string& target) {
+            auto it = store.find(k);
+            if (it != store.end()) {
+                target = it->second;
+            }
+        };
+        get_str("uid", cfg.device_uid);
+        get_str("ssid", cfg.wifi_ssid);
+        get_str("pass", cfg.wifi_password);
+        get_str("url", cfg.api_endpoint);
+        get_str("token", cfg.device_api_token);
+
+        int int_val = 0;
+        if (store.count("interval") && parseStrictInt(store.at("interval"), int_val)) {
+            cfg.sampling_interval_sec = int_val;
+        }
+        double dbl_val = 0.0;
+        if (store.count("nom_v") && parseStrictDouble(store.at("nom_v"), dbl_val)) {
+            cfg.nominal_voltage = dbl_val;
+        }
+        if (store.count("max_i") && parseStrictDouble(store.at("max_i"), dbl_val)) {
+            cfg.max_current_limit = dbl_val;
+        }
+        if (store.count("spike_w") && parseStrictDouble(store.at("spike_w"), dbl_val)) {
+            cfg.spike_threshold_watts = dbl_val;
+        }
+        if (store.count("v_cal") && parseStrictDouble(store.at("v_cal"), dbl_val)) {
+            cfg.voltage_calibration = dbl_val;
+        }
+        if (store.count("i_cal") && parseStrictDouble(store.at("i_cal"), dbl_val)) {
+            cfg.current_calibration = dbl_val;
+        }
+        if (store.count("sim_mode")) {
+            cfg.simulation_mode = (store.at("sim_mode") == "1");
+        }
+    }
+
+    /**
+     * @brief Виконує CLI-команду із викликом колбеків збереження NVS та перепідключення Wi-Fi + NTP.
+     */
+    template <typename SaveFn, typename ReconnectFn>
+    static CliCommandResult executeCommandLifecycle(
+        DeviceConfig& cfg,
+        const std::string& raw_line,
+        SaveFn&& save_fn,
+        ReconnectFn&& reconnect_fn
+    ) {
+        const auto res = applyCommand(cfg, raw_line);
+        if (res.config_changed) {
+            save_fn(cfg);
+        }
+        if (res.wifi_changed) {
+            reconnect_fn(cfg);
+        }
+        return res;
     }
 
 #ifdef ARDUINO

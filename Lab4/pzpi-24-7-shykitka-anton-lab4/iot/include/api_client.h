@@ -159,6 +159,7 @@ enum class DeliveryOutcome {
     DeliveredDirect,
     BufferedAfterDirectFailure,
     BufferedOffline,
+    BufferedAwaitingNtp,
     SyncedFromBuffer,
     BufferSyncFailed,
 };
@@ -184,6 +185,17 @@ public:
         SendFn&& send_fn
     ) {
         DeliveryReport report{};
+
+        // Якщо час ще не синхронізовано через NTP -> зберігаємо з uptime_sec у RAM-буфері без відправки
+        if (!meas.time_synced) {
+            meas.is_buffered = true;
+            buffer.push(meas);
+            report.outcome = DeliveryOutcome::BufferedAwaitingNtp;
+            return report;
+        }
+
+        // Після синхронізації NTP оновлюємо відносні мітки часу всіх очікуючих записів у буфері
+        buffer.resolveUnsyncedTimestamps(meas.epoch_utc, meas.uptime_sec);
 
         // Випадок 1: мережа доступна і буфер порожній -> пряма доставка нового вимірювання
         if (network_ready && buffer.isEmpty()) {

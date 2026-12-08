@@ -80,6 +80,28 @@ public:
         return removed;
     }
 
+    /**
+     * @brief Оновлює часові мітки буферизованих записів, знятих до синхронізації NTP,
+     *        на основі їх відносного часу uptime_sec та поточного достовірного UTC.
+     */
+    template <typename U = T>
+    std::size_t resolveUnsyncedTimestamps(int64_t current_epoch_utc, uint32_t current_uptime_sec) {
+        std::size_t updated = 0;
+        for (std::size_t i = 0; i < count_; ++i) {
+            auto& item = storage_[(head_ + i) % Capacity];
+            if (!item.time_synced) {
+                const int64_t delta_sec =
+                    (current_uptime_sec >= item.uptime_sec)
+                        ? static_cast<int64_t>(current_uptime_sec - item.uptime_sec)
+                        : 0;
+                item.epoch_utc = current_epoch_utc - delta_sec;
+                item.time_synced = true;
+                ++updated;
+            }
+        }
+        return updated;
+    }
+
     void clear() {
         head_ = 0;
         tail_ = 0;

@@ -181,6 +181,17 @@ static void testDeviceConfigCliAndValidation() {
     assert(!r_bad_interval.ok);
     assert(cfg.sampling_interval_sec == 10);
 
+    // Строга перевірка числових параметрів: хвостові символи мають відхилятися
+    auto r_garbage_interval = DeviceConfigManager::applyCommand(cfg, "set interval 10abc");
+    assert(!r_garbage_interval.ok && !r_garbage_interval.config_changed);
+    assert(cfg.sampling_interval_sec == 10);
+
+    auto r_garbage_cal = DeviceConfigManager::applyCommand(cfg, "set cal 1.2xyz 0.98");
+    assert(!r_garbage_cal.ok && !r_garbage_cal.config_changed);
+
+    auto r_garbage_limits = DeviceConfigManager::applyCommand(cfg, "set limits 25a 800");
+    assert(!r_garbage_limits.ok && !r_garbage_limits.config_changed);
+
     auto r_cal = DeviceConfigManager::applyCommand(cfg, "set cal 1.02 0.98");
     assert(r_cal.ok && approxEqual(cfg.voltage_calibration, 1.02, 0.001));
 
@@ -253,7 +264,9 @@ static void testDeliveryErrorsRetryAndBufferedFlag() {
 
     // 1. Пряма доставка при порожньому буфері -> is_buffered == false
     EnergyMeasurement m1{};
-    m1.epoch_utc = 1000;
+    m1.epoch_utc = 1796000000;
+    m1.uptime_sec = 5;
+    m1.time_synced = true;
     m1.active_power = 500.0;
     auto rep1 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m1, true, 5, mock_send);
     assert(rep1.outcome == DeliveryOutcome::DeliveredDirect);
@@ -264,7 +277,9 @@ static void testDeliveryErrorsRetryAndBufferedFlag() {
     // 2. Помилка HTTP 500 при прямій доставці -> збереження в буфер із is_buffered == true
     next_http_code = 500;
     EnergyMeasurement m2{};
-    m2.epoch_utc = 1005;
+    m2.epoch_utc = 1796000005;
+    m2.uptime_sec = 10;
+    m2.time_synced = true;
     m2.active_power = 600.0;
     auto rep2 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m2, true, 5, mock_send);
     assert(rep2.outcome == DeliveryOutcome::BufferedAfterDirectFailure);
@@ -274,7 +289,9 @@ static void testDeliveryErrorsRetryAndBufferedFlag() {
 
     // 3. Офлайн-вимірювання -> додається в буфер із is_buffered == true
     EnergyMeasurement m3{};
-    m3.epoch_utc = 1010;
+    m3.epoch_utc = 1796000010;
+    m3.uptime_sec = 15;
+    m3.time_synced = true;
     m3.active_power = 700.0;
     auto rep3 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m3, false, 5, mock_send);
     assert(rep3.outcome == DeliveryOutcome::BufferedOffline);
@@ -285,7 +302,9 @@ static void testDeliveryErrorsRetryAndBufferedFlag() {
     //    а попередні записи залишаються в буфері без дублювання (усього 3 записи: m2, m3, m4)
     next_http_code = 503;
     EnergyMeasurement m4{};
-    m4.epoch_utc = 1015;
+    m4.epoch_utc = 1796000015;
+    m4.uptime_sec = 20;
+    m4.time_synced = true;
     m4.active_power = 800.0;
     auto rep4 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m4, true, 5, mock_send);
     assert(rep4.outcome == DeliveryOutcome::BufferSyncFailed);
@@ -296,19 +315,117 @@ static void testDeliveryErrorsRetryAndBufferedFlag() {
     //    доставляються пакетом у FIFO-порядку без втрат та з is_buffered == true
     next_http_code = 201;
     EnergyMeasurement m5{};
-    m5.epoch_utc = 1020;
+    m5.epoch_utc = 1796000020;
+    m5.uptime_sec = 25;
+    m5.time_synced = true;
     m5.active_power = 900.0;
     auto rep5 = TelemetryDeliveryCoordinator::processMeasurement(cfg, buf, m5, true, 10, mock_send);
     assert(rep5.outcome == DeliveryOutcome::SyncedFromBuffer);
     assert(rep5.delivered_count == 4);
     assert(buf.isEmpty());
     assert(delivered_on_server.size() == 5);
-    assert(delivered_on_server[1].epoch_utc == 1005 && delivered_on_server[1].is_buffered == true);
-    assert(delivered_on_server[2].epoch_utc == 1010 && delivered_on_server[2].is_buffered == true);
-    assert(delivered_on_server[3].epoch_utc == 1015 && delivered_on_server[3].is_buffered == true);
-    assert(delivered_on_server[4].epoch_utc == 1020 && delivered_on_server[4].is_buffered == true);
+    assert(delivered_on_server[1].epoch_utc == 1796000005 && delivered_on_server[1].is_buffered == true);
+    assert(delivered_on_server[2].epoch_utc == 1796000010 && delivered_on_server[2].is_buffered == true);
+    assert(delivered_on_server[3].epoch_utc == 1796000015 && delivered_on_server[3].is_buffered == true);
+    assert(delivered_on_server[4].epoch_utc == 1796000020 && delivered_on_server[4].is_buffered == true);
 
     std::cout << "[PASS] testDeliveryErrorsRetryAndBufferedFlag\n";
+}
+
+static void testNtpUnsyncedBufferingWifiChangeAndRebootPersistence() {
+    DeviceConfig cfg;
+    std::map<std::string, std::string> simulated_nvs;
+    std::string connected_ssid;
+    bool ntp_sync_started = false;
+
+    auto save_cb = [&](const DeviceConfig& c) {
+        simulated_nvs = DeviceConfigManager::saveToKeyValueStore(c);
+    };
+    auto reconnect_cb = [&](const DeviceConfig& c) {
+        connected_ssid = c.wifi_ssid;
+        ntp_sync_started = true;
+    };
+
+    // 1. Зміна мережі та інших налаштувань через CLI -> збереження в NVS -> перепідключення Wi-Fi -> запуск NTP
+    auto r_wifi = DeviceConfigManager::executeCommandLifecycle(
+        cfg, "set wifi OfficeNet Pass2026", save_cb, reconnect_cb
+    );
+    assert(r_wifi.ok && r_wifi.config_changed && r_wifi.wifi_changed);
+    assert(connected_ssid == "OfficeNet");
+    assert(ntp_sync_started == true);
+
+    auto r_int = DeviceConfigManager::executeCommandLifecycle(
+        cfg, "set interval 15", save_cb, reconnect_cb
+    );
+    assert(r_int.ok && !r_int.wifi_changed);
+    auto r_cal = DeviceConfigManager::executeCommandLifecycle(
+        cfg, "set cal 1.05 0.95", save_cb, reconnect_cb
+    );
+    assert(r_cal.ok);
+
+    // 2. Перевірка збереження налаштувань після перезапуску пристрою (новий об'єкт DeviceConfig)
+    DeviceConfig rebooted_cfg{};
+    DeviceConfigManager::loadFromKeyValueStore(rebooted_cfg, simulated_nvs);
+    assert(rebooted_cfg.wifi_ssid == "OfficeNet");
+    assert(rebooted_cfg.wifi_password == "Pass2026");
+    assert(rebooted_cfg.sampling_interval_sec == 15);
+    assert(approxEqual(rebooted_cfg.voltage_calibration, 1.05, 0.001));
+    assert(approxEqual(rebooted_cfg.current_calibration, 0.95, 0.001));
+
+    // 3. Вимірювання до синхронізації NTP зберігаються з uptime_sec без відправки фейкової дати
+    RingBuffer<EnergyMeasurement, 10> buf;
+    std::vector<EnergyMeasurement> sent_records;
+    auto mock_send = [&](const DeviceConfig&,
+                         const std::vector<EnergyMeasurement>& batch,
+                         std::string&) -> int {
+        for (const auto& item : batch) {
+            sent_records.push_back(item);
+        }
+        return 201;
+    };
+
+    EnergyMeasurement pre1{};
+    pre1.epoch_utc = 0;
+    pre1.uptime_sec = 10;
+    pre1.time_synced = false;
+    pre1.active_power = 400.0;
+    auto rep_pre1 = TelemetryDeliveryCoordinator::processMeasurement(
+        rebooted_cfg, buf, pre1, true, 10, mock_send
+    );
+    assert(rep_pre1.outcome == DeliveryOutcome::BufferedAwaitingNtp);
+    assert(sent_records.empty());
+    assert(buf.size() == 1);
+
+    EnergyMeasurement pre2{};
+    pre2.epoch_utc = 0;
+    pre2.uptime_sec = 15;
+    pre2.time_synced = false;
+    pre2.active_power = 450.0;
+    auto rep_pre2 = TelemetryDeliveryCoordinator::processMeasurement(
+        rebooted_cfg, buf, pre2, true, 10, mock_send
+    );
+    assert(rep_pre2.outcome == DeliveryOutcome::BufferedAwaitingNtp);
+    assert(sent_records.empty());
+    assert(buf.size() == 2);
+
+    // 4. Після синхронізації NTP відносні мітки часу перераховуються у достовірний UTC і доставляються
+    EnergyMeasurement synced{};
+    synced.epoch_utc = 1796000020;
+    synced.uptime_sec = 20;
+    synced.time_synced = true;
+    synced.active_power = 500.0;
+    auto rep_sync = TelemetryDeliveryCoordinator::processMeasurement(
+        rebooted_cfg, buf, synced, true, 10, mock_send
+    );
+    assert(rep_sync.outcome == DeliveryOutcome::SyncedFromBuffer);
+    assert(rep_sync.delivered_count == 3);
+    assert(buf.isEmpty());
+    assert(sent_records.size() == 3);
+    assert(sent_records[0].epoch_utc == 1796000010 && sent_records[0].time_synced == true);
+    assert(sent_records[1].epoch_utc == 1796000015 && sent_records[1].time_synced == true);
+    assert(sent_records[2].epoch_utc == 1796000020 && sent_records[2].time_synced == true);
+
+    std::cout << "[PASS] testNtpUnsyncedBufferingWifiChangeAndRebootPersistence\n";
 }
 
 int main() {
@@ -317,6 +434,7 @@ int main() {
     testDeviceConfigCliAndValidation();
     testTlsTransportValidationAndJsonPayload();
     testDeliveryErrorsRetryAndBufferedFlag();
-    std::cout << "All 5 IoT C++ test suites passed!\n";
+    testNtpUnsyncedBufferingWifiChangeAndRebootPersistence();
+    std::cout << "All 6 IoT C++ test suites passed!\n";
     return 0;
 }
