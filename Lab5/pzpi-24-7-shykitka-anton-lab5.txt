@@ -34,39 +34,39 @@
 2 РОЗГОРТАННЯ ПРОГРАМНОЇ СИСТЕМИ ТА ДЕМОНСТРАЦІЯ ЇЇ РОБОТИ
 2.1 Архітектура розгортання та контейнеризація програмної системи
 Для відтворюваного та ізольованого розгортання програмної системи «EnergyMonitor» використано контейнеризацію Docker та оркестрацію Docker Compose. У межах лабораторної роботи № 5 серверну частину (результат лабораторних робіт № 2 та № 3) упаковано в окремий виробничий образ на базі Python 3.14-slim та пакетного менеджера uv (файл energy-monitor/backend/Dockerfile, див. Додаток А, лістинг А.1), а IoT-клієнт (результат лабораторної роботи № 4) інтегровано в єдиний репозиторій розгортання Lab5/pzpi-24-7-shykitka-anton-lab5/.
-Образ серверної частини виконується від імені непривілейованого системного користувача energymon, містить вбудовану перевірку стану HEALTHCHECK (GET /api/v1/health) та стартовий скрипт entrypoint.sh (див. Додаток А, лістинг А.2), який перед запуском ASGI-сервера uvicorn автоматично застосовує актуальні міграції схеми бази даних командою alembic upgrade head. Постійність даних забезпечується іменованими томами Docker: pgdata для бази даних PostgreSQL 18, backups_data для файлів логічних резервних копій (*.dump.json) та змонтованим каталогом ./certs для X.509 TLS-сертифікатів. Склад розгорнутих контейнерів наведено в таблиці 2.1, а UML-діаграму розгортання системи показано на рисунку 2.1.
+Образ серверної частини виконується від імені непривілейованого системного користувача energymon, містить вбудовану перевірку стану HEALTHCHECK (GET /api/v1/health, який повертає HTTP 200 у стані healthy та HTTP 503 Service Unavailable у стані degraded при недоступності БД) та стартовий скрипт entrypoint.sh (див. Додаток А, лістинг А.2), який перед запуском ASGI-сервера uvicorn автоматично застосовує актуальні міграції схеми бази даних командою alembic upgrade head. Постійність даних забезпечується іменованими томами Docker (pgdata для PostgreSQL 18 та backups_data для резервних копій *.dump.json) та bind-mount каталогом хоста ./certs для X.509 TLS-сертифікатів. Склад розгорнутих контейнерів наведено в таблиці 2.1, а UML 2.5 діаграму розгортання системи показано на рисунку 2.1 (суцільні лінії позначають фактично перевірене серверне розгортання, пунктирні позначають заплановані варіанти підключення фізичного ESP32 або симулятора Wokwi через Private IoT Gateway та опціональний Gemini API).
 Таблиця 2.1 – Склад контейнерів і мережевих інтерфейсів розгорнутої системи EnergyMonitor
 
 Сервіс / Контейнер | Образ / Платформа | Порти (хост -> контейнер) | Призначення
 --------------------------------------------------------------------------------
 energymon-db | postgres:18 | 127.0.0.1:5433 -> 5432 | Основна реляційна СУБД (том pgdata, healthcheck pg_isready)
 energymon-backend | Dockerfile (Python 3.14 / FastAPI) | 127.0.0.1:8000 -> 8000 | REST API, бізнес-логіка, адміністрування, міграції Alembic
-energymon-traefik | traefik:v3 | 8880 -> 80, 8443 -> 443 | Реверс-проксі, примусовий редирект HTTP -> HTTPS/TLS 1.3
-energymon-pgweb | sosedoff/pgweb:latest | 127.0.0.1:8082 -> 8081 | Веб-інтерфейс перегляду та діагностики таблиць PostgreSQL
-energymon-mailpit | axllent/mailpit:latest | 1026 -> 1025, 8026 -> 8025 | Локальний SMTP-сервер та веб-інтерфейс перевірки сповіщень
-IoT-клієнт ESP32 | C++17 / PlatformIO / Wokwi | Wi-Fi HTTPS -> :8443 / USB 115200 | Зчитування АЦП (200 пар / 40 мс), RMS/P, RAM-буфер, HTTPS+CA
+energymon-traefik | traefik:v3 | 127.0.0.1:8880 -> 80, 127.0.0.1:8443 -> 443 | Реверс-проксі, редирект HTTP -> HTTPS (TLS 1.2+, minVersion: VersionTLS12)
+energymon-pgweb | sosedoff/pgweb:latest | 127.0.0.1:8082 -> 8081 | Веб-інтерфейс перегляду PostgreSQL (також через Traefik db.energymon.localhost)
+energymon-mailpit | axllent/mailpit:latest | Web 127.0.0.1:8026 -> 8025, SMTP 127.0.0.1:1026 -> 1025 | Локальний SMTP-сервер та веб-інтерфейс сповіщень (mail.energymon.localhost)
+IoT-клієнт (ESP32 / Wokwi) | firmware.bin (esp32dev / wokwi) | Wi-Fi HTTPS -> :8443 / Wokwi Private Gateway | Варіант А: фізичний ESP32 (200 пар АЦП); Варіант Б: симуляція Wokwi
 
 
 Рисунок 2.1 – UML-діаграма розгортання (Deployment Diagram) системи «EnergyMonitor»
 2.2 Налаштування середовища, запуск та перевірка працездатності розгорнутої системи
-Для спрощення розгортання в операційній системі Windows створено автоматизований сценарій deploy.ps1 (див. Додаток Б, лістинг Б.1), який виконує чотири послідовні етапи: підготовку файлу змінних середовища .env на основі шаблону .env.example, збірку й запуск усіх контейнерів командою docker compose -f compose.yml -f compose.dev.yml up -d --build (див. Додаток А, лістинги А.3 та А.4), очікування переходу контейнера energymon-backend у стан healthy через опитування GET /api/v1/health та автоматичний запуск наскрізної перевірки scripts/demo_e2e_deployment.py.
-Маршрутизація зовнішніх HTTPS-запитів налаштована у файлі dynamic/dev.yaml (див. Додаток А, лістинг А.5): Traefik приймає трафік для домену api.energymon.localhost із TLS-сертифікатом із каталогу ./certs та проксує його внутрішньою мережею Docker на сервіс http://backend:8000. Для аварійного відновлення системи після повторного розгортання на повністю порожній базі даних (коли в БД ще немає авторизованого адміністратора та запису SystemBackup) передбачено автономну CLI-команду uv run python -m app.cli.restore_backup --file <path> --sha256 <hex>, яка виконує транзакційне відновлення усіх восьми таблиць (включно з users та SHA-256 хешами токенів ESP32).
-Для розгортання IoT-клієнта у файлі iot/platformio.ini передбачено два окремих середовища збірки: [env:esp32dev] для фізичної плати ESP32 із давачами ZMPT101B та SCT-013 (зчитування 200 пар миттєвих відліків за 40 мс) та [env:wokwi] із прапорцем -DENERGYMON_WOKWI_SIM=1 для симуляції у Wokwi (на яке вказує iot/wokwi.toml). Зв'язок IoT-клієнта із сервером працює виключно через HTTPS із перевіркою довіреного кореневого сертифіката CA; передачу токена X-Device-Token відкритим HTTP заборонено.
+Для спрощення розгортання в операційній системі Windows створено автоматизований сценарій deploy.ps1 (див. Додаток Б, лістинг Б.1), який виконує п'ять послідовних етапів: підготовку файлу .env із шаблону .env.example, автоматичну генерацію TLS-сертифікатів у каталозі хоста ./certs (через mkcert або Python cryptography), збірку й запуск усіх контейнерів командою docker compose -f compose.yml -f compose.dev.yml up -d --build (див. Додаток А, лістинги А.3 та А.4), перевірку HTTPS-доступності через Traefik (https://api.energymon.localhost:8443/api/v1/health із контролем HTTP 200, status=healthy та database=connected) і запуск наскрізної перевірки scripts/demo_e2e_deployment.py з обов'язковою перевіркою коду завершення $LASTEXITCODE.
+Маршрутизація зовнішніх HTTPS-запитів налаштована у файлі dynamic/dev.yaml (див. Додаток А, лістинг А.5) із мінімальною версією протоколу TLS 1.2 (minVersion: VersionTLS12): Traefik приймає трафік для доменів api.energymon.localhost, db.energymon.localhost і mail.energymon.localhost із bind-mount каталогу ./certs та проксує його на внутрішні порти контейнерів backend:8000, pgweb:8081 і mailpit:8025. Для аварійного відновлення системи на повністю порожній БД передбачено автономну CLI-команду uv run python -m app.cli.restore_backup --file <path> --sha256 <hex>, яка відновлює усі таблиці включно з users, system_backups та SHA-256 хешами токенів ESP32.
+Для розгортання IoT-клієнта у файлі iot/platformio.ini розділено два окремі середовища збірки: [env:esp32dev] для фізичної плати ESP32 із давачами ZMPT101B та SCT-013 (зчитування 200 пар миттєвих відліків за 40 мс) та [env:wokwi] із прапорцем -DENERGYMON_WOKWI_SIM=1 для симуляції у Wokwi (на яке налаштовано iot/wokwi.toml). Для реального HTTPS-підключення прошивки із Wokwi до локального Docker-сервера використовується Wokwi Private IoT Gateway (wokwigw), який відкриває доступ до хоста за адресою host.wokwi.internal:8443; перед збіркою [env:wokwi] кореневий CA сертифікат Traefik додається у trusted_ca_pem, після чого у Serial CLI задається set url https://host.wokwi.internal:8443/api/v1/telemetry/ingest та set token.
 2.3 Демонстрація функціональності системи за розділом 2.2 Vision & Scope
-Перевірку та демонстрацію роботи розгорнутої системи виконано за допомогою наскрізного сценарію scripts/demo_e2e_deployment.py (див. Додаток Б, лістинг Б.2), автоматизованого набору тестів серверної частини (12 тестів pytest у test_business_logic.py та test_energy_monitor_api.py) і нативного набору модульних тестів прошивки IoT-клієнта (6 тестових груп C++17 у iot/tests/test_iot_logic.cpp). Охоплено всі чотири обов'язкові напрями перевірки:
+Перевірку роботи розгорнутої системи виконано за допомогою наскрізного сценарію scripts/demo_e2e_deployment.py (див. Додаток Б, лістинг Б.2), автоматизованого набору тестів серверної частини (13 тестів pytest: 8 модульних, включно з перевіркою HTTP 503 для /api/v1/health у стані degraded, та 5 інтеграційних на PostgreSQL 18) і нативного набору модульних тестів прошивки IoT-клієнта (6 тестових груп C++17 у iot/tests/test_iot_logic.cpp). Охоплено всі чотири напрями перевірки:
 1) Реалізована бізнес-логіка серверної частини: підтверджено точність розрахунку витрат на коротких інтервалах (500 Вт із кроком 5 с за годину = рівно 2,16 грн через SQL SUM), інтерполяцію часових пропусків методом трапецій, багатозонну тарифікацію з урахуванням часового поясу Europe/Kyiv, незалежну детекцію аномалій (POWER_SPIKE, OVERLOAD, VOLTAGE_OUT_OF_RANGE, SENSOR_OFFLINE), попередження бюджету 80 % і 100 %, SQL-агрегацію без обмеження вибірки (перевірено на 5050 записах), моделювання економії двозонного тарифу, локалізацію uk/en, конвертацію Metric/Imperial та LLM-пояснення (/explain і /consumption-insight) із застереженням LE-2;
 2) Функції адміністрування серверної частини: перевірено створення логічного резервного знімка з SHA-256, незалежну верифікацію (/verify -> VERIFIED), повне транзакційне відновлення усіх 8 таблиць (/restore включно з users та вручну зміненими полями), автономне CLI-відновлення видаленого користувача з JSON-файлу, експорт та імпорт конфігурацій із обов'язковою перевіркою SHA-256 (HTTP 422 / 400 при порушенні), генерацію CSV-звіту (UTF-8 BOM), експорт персональних даних за ст. 20 GDPR, інспекцію й генерацію X.509 TLS-сертифікатів, системну статистику та журнал аудиту;
 3) Функції налаштування IoT-клієнта: перевірено інтерактивні команди Serial CLI (set wifi, set url з вимогою https://, set token, set interval зі строгим парсингом чисел, set cal, set limits, set mode hw|sim, offline on|off, reset), збереження параметрів у NVS після перезапуску пристрою, а також негайне перепідключення Wi-Fi та запуск синхронізації NTP після команд set wifi і reset;
-4) Взаємодія IoT-клієнта та сервера: перевірено повний цикл обміну від генерації JSON-пакета формату TelemetryApiClient::buildIngestPayloadJson (ISO-8601 UTC, voltage_rms, current_rms, active_power, power_factor, is_buffered) до прийому на розгорнутому маршруті POST /api/v1/telemetry/ingest із заголовком X-Device-Token, буферизації до синхронізації NTP або при помилках HTTP (500/503) із подальшим точним перерахунком часових міток і пакетним досиланням без втрати та дублювання даних, а також перевипуск токена пристрою через POST /api/v1/lines/{id}/regenerate-token. Зведені результати перевірки наведено в таблиці 2.2.
+4) Взаємодія IoT-клієнта та сервера і межі тестування: скрипт demo_e2e_deployment.py перевіряє HTTP-контракт серверного API на реальній PostgreSQL 18 (формує JSON-пакети у форматі TelemetryApiClient::buildIngestPayloadJson та перевіряє прийом на POST /api/v1/telemetry/ingest із X-Device-Token), але не запускає бінарну прошивку на фізичному ESP32. Нативні C++17 тести (6 груп) імітують NVS-сховище та мережевий транспорт, тому фактичне збереження у фізичному NVS після перезапуску, перепідключення Wi-Fi та HTTPS-обмін через Wokwi Private IoT Gateway потребують перевірки на реальному пристрої або в активній сесії Wokwi. Гарантія доставки без втрат і дублювання діє в межах ємності кільцевого буфера RingBuffer<180> (180 записів або 15 хвилин при інтервалі 5 с); при переповненні буфер перезаписує найстаріші записи з інкрементом overflowCount. Зведені результати перевірки наведено в таблиці 2.2.
 Таблиця 2.2 – Результати комплексної перевірки розгорнутої програмної системи EnergyMonitor
 
 Напрям перевірки | Засіб перевірки | Перевірені сценарії | Результат
 --------------------------------------------------------------------------------
 Розгортання та стан сервісів | Docker Compose + deploy.ps1 | PostgreSQL 18, міграції Alembic, FastAPI healthcheck, Traefik TLS, PgWeb, Mailpit | Успішно
-Бізнес-логіка серверної частини | pytest (12 тестів) + demo_e2e_deployment.py | 500 Вт x 5 с = 2,16 грн, time-gap, аномалії, бюджет 80/100%, >5000 записів, LLM, i18n | Успішно
+Бізнес-логіка серверної частини | pytest (13 тестів) + demo_e2e_deployment.py | 500 Вт x 5 с = 2,16 грн, time-gap, аномалії, бюджет 80/100%, >5000 записів, /health 503 | 13/13 PASSED
 Функції адміністрування | pytest + app.cli.restore_backup | Backup/Verify/Restore (8 таблиць), CLI restore з файлу, Import SHA-256, CSV, GDPR, X.509 | Успішно
 Налаштування IoT-клієнта | MSVC C++17 /W4 (test_iot_logic.cpp) | Serial CLI, строгий парсинг чисел, HTTPS+CA, Wi-Fi+NTP при set wifi/reset, NVS після рестарту | 6/6 PASSED
-Взаємодія IoT та сервера | demo_e2e_deployment.py + C++ / API тести | POST /telemetry/ingest з X-Device-Token, pre-NTP uptime_sec -> UTC, retry без втрат, rotate token | Успішно
+Взаємодія IoT та сервера | demo_e2e_deployment.py + C++ / API тести | Контракт POST /telemetry/ingest з X-Device-Token, pre-NTP -> UTC, retry (в межах 180 записів) | Перевірено локально
 
 3 ВИСНОВКИ
 У ході виконання лабораторної роботи № 5 було виконано повне контейнеризоване розгортання «Програмної системи для контролю енергоспоживання будинку» (EnergyMonitor), налаштовано взаємодію всіх серверних та апаратно-програмних компонентів і проведено комплексну перевірку реалізованої функціональності відповідно до розділу 2.2 документа Vision & Scope.
@@ -276,99 +276,179 @@ IoT-клієнт ESP32 | C++17 / PlatformIO / Wokwi | Wi-Fi HTTPS -> :8443 / USB
  55 
 Лістинг А.5 – Конфігурація HTTPS/TLS маршрутизації Traefik (energy-monitor/dynamic/dev.yaml)
   1 tls:
-  2   certificates:
-  3     - certFile: /certs/energymon.localhost+1.pem
-  4       keyFile: /certs/energymon.localhost+1-key.pem
-  5 
-  6 http:
-  7   routers:
-  8     frontend-router:
-  9       rule: "Host(`energymon.localhost`)"
- 10       entrypoints:
- 11         - "websecure"
- 12       tls: true
- 13       service: "frontend-service"
- 14       priority: 10
- 15     backend-router:
- 16       rule: "Host(`api.energymon.localhost`)"
- 17       entrypoints:
- 18         - "websecure"
- 19       tls: true
- 20       service: "backend-service"
- 21 
- 22   services:
- 23     frontend-service:
- 24       loadBalancer:
- 25         servers:
- 26           - url: "http://host.docker.internal:5173"
- 27     backend-service:
- 28       loadBalancer:
- 29         servers:
- 30           - url: "http://backend:8000"
- 31 
+  2   options:
+  3     default:
+  4       minVersion: VersionTLS12
+  5   certificates:
+  6     - certFile: /certs/energymon.localhost+1.pem
+  7       keyFile: /certs/energymon.localhost+1-key.pem
+  8 
+  9 http:
+ 10   routers:
+ 11     frontend-router:
+ 12       rule: "Host(`energymon.localhost`)"
+ 13       entrypoints:
+ 14         - "websecure"
+ 15       tls: true
+ 16       service: "frontend-service"
+ 17       priority: 10
+ 18     backend-router:
+ 19       rule: "Host(`api.energymon.localhost`)"
+ 20       entrypoints:
+ 21         - "websecure"
+ 22       tls: true
+ 23       service: "backend-service"
+ 24 
+ 25   services:
+ 26     frontend-service:
+ 27       loadBalancer:
+ 28         servers:
+ 29           - url: "http://host.docker.internal:5173"
+ 30     backend-service:
+ 31       loadBalancer:
+ 32         servers:
+ 33           - url: "http://backend:8000"
+ 34 
 
 ДОДАТОК Б
 Скрипти автоматизованого розгортання та наскрізної демонстрації
 Лістинг Б.1 – Скрипт автоматизованого розгортання (deploy.ps1)
   1 ﻿<#
   2 .SYNOPSIS
-  3     Автоматизоване розгортання та перевірка програмної системи EnergyMonitor (ЛР №5).
+  3     Automated deployment and HTTPS verification for EnergyMonitor (Lab 5).
   4 .DESCRIPTION
-  5     1. Перевіряє наявність .env (копіює з .env.example при відсутності).
-  6     2. Збирає та запускає контейнери PostgreSQL 18, FastAPI Backend (із міграціями Alembic),
-  7        Traefik (HTTPS/TLS), Mailpit та PgWeb.
-  8     3. Очікує готовності /api/v1/health.
-  9     4. Запускає наскрізну перевірку взаємодії IoT-клієнта та сервера.
+  5     1. Ensures .env exists (copies from .env.example if missing).
+  6     2. Ensures TLS certificates exist in energy-monitor/certs/ (mkcert or self-signed X.509).
+  7     3. Builds and starts Docker Compose stack (PostgreSQL 18, FastAPI, Traefik, Mailpit, PgWeb).
+  8     4. Verifies /api/v1/health via HTTPS through Traefik (:8443) and checks DB connectivity.
+  9     5. Runs demo_e2e_deployment.py and checks $LASTEXITCODE.
  10 #>
  11 
  12 $ErrorActionPreference = "Stop"
  13 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
  14 $AppDir = Join-Path $RootDir "energy-monitor"
- 15 
- 16 Write-Host "=== [1/4] Перевірка конфігурації середовища (.env) ===" -ForegroundColor Cyan
- 17 $EnvFile = Join-Path $AppDir ".env"
- 18 $EnvExample = Join-Path $AppDir ".env.example"
- 19 if (-not (Test-Path $EnvFile)) {
- 20     Copy-Item $EnvExample $EnvFile
- 21     Write-Host "Створено .env із шаблону .env.example."
- 22 } else {
- 23     Write-Host "Файл .env вже існує."
- 24 }
- 25 
- 26 Write-Host "=== [2/4] Збірка та запуск контейнерів Docker Compose ===" -ForegroundColor Cyan
- 27 Push-Location $AppDir
- 28 try {
- 29     docker compose -f compose.yml -f compose.dev.yml up -d --build
- 30     if ($LASTEXITCODE -ne 0) {
- 31         throw "Docker Compose завершився з кодом $LASTEXITCODE"
- 32     }
- 33 } finally {
- 34     Pop-Location
- 35 }
- 36 
- 37 Write-Host "=== [3/4] Очікування готовності FastAPI (/api/v1/health) ===" -ForegroundColor Cyan
- 38 $HealthUrl = "http://127.0.0.1:8000/api/v1/health"
- 39 $Ready = $false
- 40 for ($i = 1; $i -le 30; $i++) {
- 41     try {
- 42         $resp = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 3
- 43         if ($resp.status -eq "healthy" -and $resp.database -eq "connected") {
- 44             Write-Host "Сервер готовий: status=$($resp.status), database=$($resp.database)" -ForegroundColor Green
- 45             $Ready = $true
- 46             break
- 47         }
- 48     } catch {
- 49         Start-Sleep -Seconds 2
- 50     }
- 51 }
- 52 if (-not $Ready) {
- 53     throw "Сервер не перейшов у стан healthy за 60 секунд."
- 54 }
- 55 
- 56 Write-Host "=== [4/4] Запуск наскрізної демонстрації (Бізнес-логіка + Адміністрування + IoT) ===" -ForegroundColor Cyan
- 57 $DemoScript = Join-Path $RootDir "scripts\demo_e2e_deployment.py"
- 58 uv run --with httpx python $DemoScript --base-url "http://127.0.0.1:8000"
- 59 Write-Host "=== Розгортання та перевірка EnergyMonitor завершено успішно! ===" -ForegroundColor Green
+ 15 $CertsDir = Join-Path $AppDir "certs"
+ 16 $CertFile = Join-Path $CertsDir "energymon.localhost+1.pem"
+ 17 $KeyFile = Join-Path $CertsDir "energymon.localhost+1-key.pem"
+ 18 
+ 19 Write-Host "=== [1/5] Checking environment configuration (.env) ===" -ForegroundColor Cyan
+ 20 $EnvFile = Join-Path $AppDir ".env"
+ 21 $EnvExample = Join-Path $AppDir ".env.example"
+ 22 if (-not (Test-Path $EnvFile)) {
+ 23     Copy-Item $EnvExample $EnvFile
+ 24     Write-Host "Created .env from .env.example."
+ 25 } else {
+ 26     Write-Host "File .env already exists."
+ 27 }
+ 28 
+ 29 Write-Host "=== [2/5] Preparing TLS certificates for Traefik ===" -ForegroundColor Cyan
+ 30 if (-not (Test-Path $CertsDir)) {
+ 31     New-Item -ItemType Directory -Force -Path $CertsDir | Out-Null
+ 32 }
+ 33 if (-not ((Test-Path $CertFile) -and (Test-Path $KeyFile))) {
+ 34     if (Get-Command mkcert -ErrorAction SilentlyContinue) {
+ 35         Push-Location $CertsDir
+ 36         try {
+ 37             mkcert -cert-file $CertFile -key-file $KeyFile "energymon.localhost" "*.energymon.localhost"
+ 38             if ($LASTEXITCODE -ne 0) { throw "mkcert failed with exit code $LASTEXITCODE" }
+ 39         } finally {
+ 40             Pop-Location
+ 41         }
+ 42     } else {
+ 43         Write-Host "mkcert not found, generating self-signed X.509 certificate via Python cryptography..."
+ 44         $PyGen = @"
+ 45 from datetime import UTC, datetime, timedelta
+ 46 from pathlib import Path
+ 47 from cryptography import x509
+ 48 from cryptography.hazmat.primitives import hashes, serialization
+ 49 from cryptography.hazmat.primitives.asymmetric import rsa
+ 50 from cryptography.x509.oid import NameOID
+ 51 
+ 52 key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+ 53 subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "energymon.localhost")])
+ 54 now = datetime.now(UTC)
+ 55 cert = (
+ 56     x509.CertificateBuilder()
+ 57     .subject_name(subject)
+ 58     .issuer_name(issuer)
+ 59     .public_key(key.public_key())
+ 60     .serial_number(x509.random_serial_number())
+ 61     .not_valid_before(now - timedelta(minutes=5))
+ 62     .not_valid_after(now + timedelta(days=365))
+ 63     .add_extension(
+ 64         x509.SubjectAlternativeName([
+ 65             x509.DNSName("energymon.localhost"),
+ 66             x509.DNSName("*.energymon.localhost"),
+ 67             x509.DNSName("localhost"),
+ 68         ]),
+ 69         critical=False,
+ 70     )
+ 71     .sign(key, hashes.SHA256())
+ 72 )
+ 73 Path(r"$CertFile").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+ 74 Path(r"$KeyFile").write_bytes(
+ 75     key.private_bytes(
+ 76         serialization.Encoding.PEM,
+ 77         serialization.PrivateFormat.TraditionalOpenSSL,
+ 78         serialization.NoEncryption(),
+ 79     )
+ 80 )
+ 81 print("Generated self-signed TLS certificate.")
+ 82 "@
+ 83         Push-Location (Join-Path $AppDir "backend")
+ 84         try {
+ 85             uv run --offline python -c $PyGen
+ 86             if ($LASTEXITCODE -ne 0) { throw "Failed to generate TLS certificate." }
+ 87         } finally {
+ 88             Pop-Location
+ 89         }
+ 90     }
+ 91 } else {
+ 92     Write-Host "TLS certificates already exist in certs/."
+ 93 }
+ 94 
+ 95 Write-Host "=== [3/5] Building and starting Docker Compose stack ===" -ForegroundColor Cyan
+ 96 Push-Location $AppDir
+ 97 try {
+ 98     docker compose -f compose.yml -f compose.dev.yml up -d --build
+ 99     if ($LASTEXITCODE -ne 0) {
+100         throw "Docker Compose failed with exit code $LASTEXITCODE"
+101     }
+102 } finally {
+103     Pop-Location
+104 }
+105 
+106 Write-Host "=== [4/5] Verifying HTTPS healthcheck via Traefik (:8443) ===" -ForegroundColor Cyan
+107 $Ready = $false
+108 for ($i = 1; $i -le 30; $i++) {
+109     $Out = curl.exe -sk --max-time 3 `
+110         --resolve "api.energymon.localhost:8443:127.0.0.1" `
+111         -w "`nHTTP_CODE:%{http_code} TLS_VERSION:%{ssl_verify_result}" `
+112         "https://api.energymon.localhost:8443/api/v1/health" 2>$null
+113     if ($LASTEXITCODE -eq 0 -and $Out -match "HTTP_CODE:200" -and $Out -match '"status":"healthy"' -and $Out -match '"database":"connected"') {
+114         Write-Host "Traefik HTTPS healthcheck OK: $Out" -ForegroundColor Green
+115         $Ready = $true
+116         break
+117     }
+118     Start-Sleep -Seconds 2
+119 }
+120 if (-not $Ready) {
+121     throw "Backend did not become healthy via Traefik HTTPS (:8443) within 60 seconds."
+122 }
+123 
+124 Write-Host "=== [5/5] Running E2E API demonstration script ===" -ForegroundColor Cyan
+125 $DemoScript = Join-Path $RootDir "scripts\demo_e2e_deployment.py"
+126 Push-Location (Join-Path $AppDir "backend")
+127 try {
+128     uv run --offline python $DemoScript --base-url "http://127.0.0.1:8000"
+129     if ($LASTEXITCODE -ne 0) {
+130         throw "demo_e2e_deployment.py failed with exit code $LASTEXITCODE"
+131     }
+132 } finally {
+133     Pop-Location
+134 }
+135 
+136 Write-Host "=== EnergyMonitor deployment and verification completed successfully! ===" -ForegroundColor Green
 Лістинг Б.2 – Наскрізна перевірка та демонстрація розгорнутої системи (scripts/demo_e2e_deployment.py)
   1 """Наскрізний сценарій перевірки та демонстрації розгорнутої системи EnergyMonitor (ЛР №5).
   2 

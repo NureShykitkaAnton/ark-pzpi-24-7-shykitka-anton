@@ -159,3 +159,22 @@ def test_sub_kopiyka_cost_accumulation_500w_5s_one_hour() -> None:
 
     total_cost_1h = sum((cost_delta for _ in range(720)), Decimal("0.0000"))
     assert total_cost_1h.quantize(Decimal("0.01")) == Decimal("2.16")
+
+
+@pytest.mark.asyncio
+async def test_health_returns_503_when_db_degraded() -> None:
+    """Перевіряє, що /api/v1/health повертає HTTP 503 при недоступності БД (degraded)."""
+    from fastapi import Response
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.modules.health.router import health_check
+
+    class FailingSession:
+        async def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise SQLAlchemyError("DB unreachable")
+
+    resp = Response()
+    body = await health_check(session=FailingSession(), response=resp)  # type: ignore[arg-type]
+    assert body.status == "degraded"
+    assert body.database.startswith("unhealthy")
+    assert resp.status_code == 503

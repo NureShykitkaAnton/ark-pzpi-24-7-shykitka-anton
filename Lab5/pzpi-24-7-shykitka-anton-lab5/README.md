@@ -26,7 +26,7 @@ pnpm verify:all
 Команда послідовно виконує **5 етапів перевірки**:
 1. Перевіряє `.env` (створює з `.env.example` за відсутності) та запускає контейнери `energymon-db` (PostgreSQL 18), `energymon-traefik`, `energymon-mailpit`, `energymon-pgweb`.
 2. Застосовує міграції бази даних (`alembic upgrade head`).
-3. Запускає **12 модульних та інтеграційних тестів** серверної частини (`pytest` проти PostgreSQL 18, включно з точністю 500 Вт × 5 с = 2,16 грн, `>5000` записів, `SHA-256` імпортом, повним `restore` та CLI-відновленням видаленого користувача).
+3. Запускає **13 модульних та інтеграційних тестів** серверної частини (`pytest` проти PostgreSQL 18, включно з HTTP 503 при стані `/health` `degraded`, точністю 500 Вт × 5 с = 2,16 грн, `>5000` записів, `SHA-256` імпортом, повним `restore` та CLI-відновленням видаленого користувача).
 4. Піднімає живий сервер FastAPI та виконує **наскрізний сценарій `demo_e2e_deployment.py`** (реєстрація, двозонний тариф, IoT-лінія з `X-Device-Token`, передача телеметрії на `POST /api/v1/telemetry/ingest`, аналітика, бюджет, LLM-інсайт, експорт SHA-256, CSV, GDPR).
 5. Компілює (`MSVC /std:c++17 /W4`) та запускає **6 груп модульних тестів IoT-клієнта** (`test_iot_logic.cpp`).
 
@@ -73,3 +73,14 @@ uv run python -m app.cli.restore_backup --file <шлях_до_файлу.dump.js
    - Світлодіоди (**GPIO 2, 4, 5**) відображають стан Wi-Fi, наявність записів у буфері та локальні тривоги.
 4. У **Serial Monitor (115200 бод)** доступні команди налаштування:
    `help`, `config`, `status`, `buffer`, `set wifi <ssid> [pass]`, `set url <https://...>`, `set token <token>`, `set interval <1..60>`, `set cal <v> <i>`, `set limits <i_max> <spike_w>`, `set mode <hw|sim>`, `offline <on|off>`, `reset`.
+
+### 4.3 Доступ Wokwi до локального API через Wokwi Private IoT Gateway
+Для реального HTTPS-надсилання телеметрії з прошивки Wokwi на локальний Docker-сервер:
+1. Встановіть та запустіть `wokwigw` (Wokwi Private IoT Gateway) на хості — він прокидає локальний хост у мережу симулятора під іменем `host.wokwi.internal`.
+2. Додайте кореневий CA сертифіката з каталогу `energy-monitor/certs/` у `trusted_ca_pem` прошивки (`iot/include/device_config.h`) та перезберіть `pio run -e wokwi`.
+3. У Serial Monitor Wokwi налаштуйте адресу й токен лінії:
+   ```text
+   set url https://host.wokwi.internal:8443/api/v1/telemetry/ingest
+   set token <X-Device-Token>
+   ```
+   *(Примітка: гарантія буферизації без втрат діє в межах ємності `RingBuffer<180>` — 15 хвилин при інтервалі 5 с; при переповненні найстаріші записи перезаписуються.)*

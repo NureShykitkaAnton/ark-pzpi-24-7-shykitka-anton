@@ -1,4 +1,7 @@
 tls:
+  options:
+    default:
+      minVersion: VersionTLS12
   certificates:
     - certFile: /certs/energymon.localhost+1.pem
       keyFile: /certs/energymon.localhost+1-key.pem
