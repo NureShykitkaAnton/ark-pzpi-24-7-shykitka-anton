@@ -13,7 +13,9 @@
     "generate:api": "cd backend && uv run python -m app.scripts.export_openapi",
     "lint:backend": "cd backend && uv run ruff check . && uv run ty check app",
     "format:backend": "cd backend && uv run ruff format .",
-    "test:backend": "cd backend && uv run pytest"
+    "test:backend": "cd backend && uv run pytest",
+    "demo": "cd backend && uv run python ../../scripts/demo_e2e_deployment.py --base-url http://127.0.0.1:8000",
+    "verify:all": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/verify_all.ps1"
   }
 }
 
