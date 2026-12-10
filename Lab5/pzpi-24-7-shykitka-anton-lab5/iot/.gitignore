@@ -1,0 +1,7 @@
+.pio/
+.vscode/
+*.exe
+*.obj
+*.out
+*.bin
+*.elf

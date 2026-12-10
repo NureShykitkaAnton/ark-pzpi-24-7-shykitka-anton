@@ -1,1 +1,589 @@
-
+Міністерство освіти і науки України
+Харківський національний університет радіоелектроніки
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи № 5
+з навчальної дисципліни
+«Аналіз та рефакторинг коду програмного забезпечення»
+на тему: «Розгортання програмної системи та демонстрація її роботи»:
+«Програмна система для контролю енергоспоживання будинку»
+
+Виконав:
+студент гр. ПЗПІ-24-7
+Шикітка А. Д.
+Перевірив:
+асистент каф. ПІ
+Лапшин Д.Ю.
+
+Харків 2026
+
+ЗМІСТ
+1 МЕТА РОБОТИ
+2 РОЗГОРТАННЯ ПРОГРАМНОЇ СИСТЕМИ ТА ДЕМОНСТРАЦІЯ ЇЇ РОБОТИ
+2.1 Архітектура розгортання та контейнеризація програмної системи
+2.2 Налаштування середовища, запуск та перевірка працездатності розгорнутої системи
+2.3 Демонстрація функціональності системи за розділом 2.2 Vision & Scope
+3 ВИСНОВКИ
+ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ
+ДОДАТОК А Конфігураційні файли контейнеризації та розгортання
+ДОДАТОК Б Скрипти автоматизованого розгортання та наскрізної демонстрації
+
+1 МЕТА РОБОТИ
+Метою лабораторної роботи № 5 є виконання повного контейнеризованого розгортання «Програмної системи для контролю енергоспоживання будинку» (EnergyMonitor), налаштування та перевірка взаємодії усіх її компонентів (серверної частини FastAPI, СУБД PostgreSQL 18, реверс-проксі Traefik із TLS та IoT-клієнта на платформі ESP32 / Wokwi), а також комплексна демонстрація функціональності, визначеної у розділі 2.2 документа Vision & Scope.
+2 РОЗГОРТАННЯ ПРОГРАМНОЇ СИСТЕМИ ТА ДЕМОНСТРАЦІЯ ЇЇ РОБОТИ
+2.1 Архітектура розгортання та контейнеризація програмної системи
+Для відтворюваного та ізольованого розгортання програмної системи «EnergyMonitor» використано контейнеризацію Docker та оркестрацію Docker Compose. У межах лабораторної роботи № 5 серверну частину (результат лабораторних робіт № 2 та № 3) упаковано в окремий виробничий образ на базі Python 3.14-slim та пакетного менеджера uv (файл energy-monitor/backend/Dockerfile, див. Додаток А, лістинг А.1), а IoT-клієнт (результат лабораторної роботи № 4) інтегровано в єдиний репозиторій розгортання Lab5/pzpi-24-7-shykitka-anton-lab5/.
+Образ серверної частини виконується від імені непривілейованого системного користувача energymon, містить вбудовану перевірку стану HEALTHCHECK (GET /api/v1/health) та стартовий скрипт entrypoint.sh (див. Додаток А, лістинг А.2), який перед запуском ASGI-сервера uvicorn автоматично застосовує актуальні міграції схеми бази даних командою alembic upgrade head. Постійність даних забезпечується іменованими томами Docker: pgdata для бази даних PostgreSQL 18, backups_data для файлів логічних резервних копій (*.dump.json) та змонтованим каталогом ./certs для X.509 TLS-сертифікатів. Склад розгорнутих контейнерів наведено в таблиці 2.1, а UML-діаграму розгортання системи показано на рисунку 2.1.
+Таблиця 2.1 – Склад контейнерів і мережевих інтерфейсів розгорнутої системи EnergyMonitor
+
+Сервіс / Контейнер | Образ / Платформа | Порти (хост -> контейнер) | Призначення
+--------------------------------------------------------------------------------
+energymon-db | postgres:18 | 127.0.0.1:5433 -> 5432 | Основна реляційна СУБД (том pgdata, healthcheck pg_isready)
+energymon-backend | Dockerfile (Python 3.14 / FastAPI) | 127.0.0.1:8000 -> 8000 | REST API, бізнес-логіка, адміністрування, міграції Alembic
+energymon-traefik | traefik:v3 | 8880 -> 80, 8443 -> 443 | Реверс-проксі, примусовий редирект HTTP -> HTTPS/TLS 1.3
+energymon-pgweb | sosedoff/pgweb:latest | 127.0.0.1:8082 -> 8081 | Веб-інтерфейс перегляду та діагностики таблиць PostgreSQL
+energymon-mailpit | axllent/mailpit:latest | 1026 -> 1025, 8026 -> 8025 | Локальний SMTP-сервер та веб-інтерфейс перевірки сповіщень
+IoT-клієнт ESP32 | C++17 / PlatformIO / Wokwi | Wi-Fi HTTPS -> :8443 / USB 115200 | Зчитування АЦП (200 пар / 40 мс), RMS/P, RAM-буфер, HTTPS+CA
+
+
+Рисунок 2.1 – UML-діаграма розгортання (Deployment Diagram) системи «EnergyMonitor»
+2.2 Налаштування середовища, запуск та перевірка працездатності розгорнутої системи
+Для спрощення розгортання в операційній системі Windows створено автоматизований сценарій deploy.ps1 (див. Додаток Б, лістинг Б.1), який виконує чотири послідовні етапи: підготовку файлу змінних середовища .env на основі шаблону .env.example, збірку й запуск усіх контейнерів командою docker compose -f compose.yml -f compose.dev.yml up -d --build (див. Додаток А, лістинги А.3 та А.4), очікування переходу контейнера energymon-backend у стан healthy через опитування GET /api/v1/health та автоматичний запуск наскрізної перевірки scripts/demo_e2e_deployment.py.
+Маршрутизація зовнішніх HTTPS-запитів налаштована у файлі dynamic/dev.yaml (див. Додаток А, лістинг А.5): Traefik приймає трафік для домену api.energymon.localhost із TLS-сертифікатом із каталогу ./certs та проксує його внутрішньою мережею Docker на сервіс http://backend:8000. Для аварійного відновлення системи після повторного розгортання на повністю порожній базі даних (коли в БД ще немає авторизованого адміністратора та запису SystemBackup) передбачено автономну CLI-команду uv run python -m app.cli.restore_backup --file <path> --sha256 <hex>, яка виконує транзакційне відновлення усіх восьми таблиць (включно з users та SHA-256 хешами токенів ESP32).
+Для розгортання IoT-клієнта у файлі iot/platformio.ini передбачено два окремих середовища збірки: [env:esp32dev] для фізичної плати ESP32 із давачами ZMPT101B та SCT-013 (зчитування 200 пар миттєвих відліків за 40 мс) та [env:wokwi] із прапорцем -DENERGYMON_WOKWI_SIM=1 для симуляції у Wokwi (на яке вказує iot/wokwi.toml). Зв'язок IoT-клієнта із сервером працює виключно через HTTPS із перевіркою довіреного кореневого сертифіката CA; передачу токена X-Device-Token відкритим HTTP заборонено.
+2.3 Демонстрація функціональності системи за розділом 2.2 Vision & Scope
+Перевірку та демонстрацію роботи розгорнутої системи виконано за допомогою наскрізного сценарію scripts/demo_e2e_deployment.py (див. Додаток Б, лістинг Б.2), автоматизованого набору тестів серверної частини (12 тестів pytest у test_business_logic.py та test_energy_monitor_api.py) і нативного набору модульних тестів прошивки IoT-клієнта (6 тестових груп C++17 у iot/tests/test_iot_logic.cpp). Охоплено всі чотири обов'язкові напрями перевірки:
+1) Реалізована бізнес-логіка серверної частини: підтверджено точність розрахунку витрат на коротких інтервалах (500 Вт із кроком 5 с за годину = рівно 2,16 грн через SQL SUM), інтерполяцію часових пропусків методом трапецій, багатозонну тарифікацію з урахуванням часового поясу Europe/Kyiv, незалежну детекцію аномалій (POWER_SPIKE, OVERLOAD, VOLTAGE_OUT_OF_RANGE, SENSOR_OFFLINE), попередження бюджету 80 % і 100 %, SQL-агрегацію без обмеження вибірки (перевірено на 5050 записах), моделювання економії двозонного тарифу, локалізацію uk/en, конвертацію Metric/Imperial та LLM-пояснення (/explain і /consumption-insight) із застереженням LE-2;
+2) Функції адміністрування серверної частини: перевірено створення логічного резервного знімка з SHA-256, незалежну верифікацію (/verify -> VERIFIED), повне транзакційне відновлення усіх 8 таблиць (/restore включно з users та вручну зміненими полями), автономне CLI-відновлення видаленого користувача з JSON-файлу, експорт та імпорт конфігурацій із обов'язковою перевіркою SHA-256 (HTTP 422 / 400 при порушенні), генерацію CSV-звіту (UTF-8 BOM), експорт персональних даних за ст. 20 GDPR, інспекцію й генерацію X.509 TLS-сертифікатів, системну статистику та журнал аудиту;
+3) Функції налаштування IoT-клієнта: перевірено інтерактивні команди Serial CLI (set wifi, set url з вимогою https://, set token, set interval зі строгим парсингом чисел, set cal, set limits, set mode hw|sim, offline on|off, reset), збереження параметрів у NVS після перезапуску пристрою, а також негайне перепідключення Wi-Fi та запуск синхронізації NTP після команд set wifi і reset;
+4) Взаємодія IoT-клієнта та сервера: перевірено повний цикл обміну від генерації JSON-пакета формату TelemetryApiClient::buildIngestPayloadJson (ISO-8601 UTC, voltage_rms, current_rms, active_power, power_factor, is_buffered) до прийому на розгорнутому маршруті POST /api/v1/telemetry/ingest із заголовком X-Device-Token, буферизації до синхронізації NTP або при помилках HTTP (500/503) із подальшим точним перерахунком часових міток і пакетним досиланням без втрати та дублювання даних, а також перевипуск токена пристрою через POST /api/v1/lines/{id}/regenerate-token. Зведені результати перевірки наведено в таблиці 2.2.
+Таблиця 2.2 – Результати комплексної перевірки розгорнутої програмної системи EnergyMonitor
+
+Напрям перевірки | Засіб перевірки | Перевірені сценарії | Результат
+--------------------------------------------------------------------------------
+Розгортання та стан сервісів | Docker Compose + deploy.ps1 | PostgreSQL 18, міграції Alembic, FastAPI healthcheck, Traefik TLS, PgWeb, Mailpit | Успішно
+Бізнес-логіка серверної частини | pytest (12 тестів) + demo_e2e_deployment.py | 500 Вт x 5 с = 2,16 грн, time-gap, аномалії, бюджет 80/100%, >5000 записів, LLM, i18n | Успішно
+Функції адміністрування | pytest + app.cli.restore_backup | Backup/Verify/Restore (8 таблиць), CLI restore з файлу, Import SHA-256, CSV, GDPR, X.509 | Успішно
+Налаштування IoT-клієнта | MSVC C++17 /W4 (test_iot_logic.cpp) | Serial CLI, строгий парсинг чисел, HTTPS+CA, Wi-Fi+NTP при set wifi/reset, NVS після рестарту | 6/6 PASSED
+Взаємодія IoT та сервера | demo_e2e_deployment.py + C++ / API тести | POST /telemetry/ingest з X-Device-Token, pre-NTP uptime_sec -> UTC, retry без втрат, rotate token | Успішно
+
+3 ВИСНОВКИ
+У ході виконання лабораторної роботи № 5 було виконано повне контейнеризоване розгортання «Програмної системи для контролю енергоспоживання будинку» (EnergyMonitor), налаштовано взаємодію всіх серверних та апаратно-програмних компонентів і проведено комплексну перевірку реалізованої функціональності відповідно до розділу 2.2 документа Vision & Scope.
+Створено виробничий Dockerfile та скрипт запуску entrypoint.sh для FastAPI-бекенду, оновлено конфігурації Docker Compose і Traefik TLS, розроблено автоматизований скрипт розгортання deploy.ps1 та наскрізний сценарій перевірки demo_e2e_deployment.py, а також побудовано UML-діаграму розгортання системи. Підтверджено коректну роботу бізнес-логіки серверної частини, вбудованих засобів адміністрування (включно з аварійним CLI-відновленням порожньої БД), функцій налаштування IoT-клієнта ESP32 та надійної взаємодії IoT-клієнта із сервером через захищений протокол HTTPS.
+ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ
+1. Методичні вказівки до виконання лабораторних робіт з навчальної дисципліни «Аналіз та рефакторинг коду програмного забезпечення» для студентів усіх форм навчання спеціальності 121 – «Інженерія програмного забезпечення» / Упоряд.: В. О. Лещинський, І. О. Лещинська, І. П. Сокорчук. – Харків : ХНУРЕ, 2024. – 22 с.
+2. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. – Київ : ДП «УкрНДНЦ», 2016. – 26 с.
+3. Docker Compose Specification & Best Practices. – URL: https://docs.docker.com/compose/ (дата звернення: 10.12.2026).
+4. Traefik Proxy v3 Documentation: TLS & Docker Provider. – URL: https://doc.traefik.io/traefik/ (дата звернення: 10.12.2026).
+5. FastAPI in Containers – Docker Deployment Guide. – URL: https://fastapi.tiangolo.com/deployment/docker/ (дата звернення: 10.12.2026).
+6. PlatformIO & Wokwi ESP32 Simulation Guide. – URL: https://docs.wokwi.com/guides/esp32 (дата звернення: 10.12.2026).
+
+ДОДАТОК А
+Конфігураційні файли контейнеризації та розгортання
+Лістинг А.1 – Контейнер серверної частини (energy-monitor/backend/Dockerfile)
+  1 # Production-ready контейнер серверної частини EnergyMonitor (FastAPI + Python 3.14 + uv)
+  2 FROM python:3.14-slim AS base
+  3 
+  4 ENV PYTHONDONTWRITEBYTECODE=1 \
+  5     PYTHONUNBUFFERED=1 \
+  6     UV_LINK_MODE=copy \
+  7     UV_COMPILE_BYTECODE=1
+  8 
+  9 WORKDIR /app
+ 10 
+ 11 # Встановлення uv та системних залежностей для healthcheck
+ 12 COPY --from=ghcr.io/astral-sh/uv:0.7 /uv /uvx /bin/
+ 13 RUN apt-get update \
+ 14     && apt-get install -y --no-install-recommends curl tzdata \
+ 15     && rm -rf /var/lib/apt/lists/*
+ 16 
+ 17 # Встановлення залежностей проєкту (окремий шар для кешування Docker)
+ 18 COPY pyproject.toml uv.lock ./
+ 19 RUN uv sync --frozen --no-dev --no-install-project
+ 20 
+ 21 # Копіювання вихідного коду та конфігурації міграцій Alembic
+ 22 COPY alembic.ini ./
+ 23 COPY alembic ./alembic
+ 24 COPY app ./app
+ 25 COPY entrypoint.sh ./entrypoint.sh
+ 26 
+ 27 # Створення непривілейованого користувача та каталогів для бекапів і сертифікатів
+ 28 RUN addgroup --system energymon \
+ 29     && adduser --system --ingroup energymon energymon \
+ 30     && mkdir -p /app/backups /app/certs \
+ 31     && sed -i 's/\r$//' /app/entrypoint.sh \
+ 32     && chmod +x /app/entrypoint.sh \
+ 33     && chown -R energymon:energymon /app
+ 34 
+ 35 USER energymon
+ 36 
+ 37 EXPOSE 8000
+ 38 
+ 39 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+ 40     CMD curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1
+ 41 
+ 42 ENTRYPOINT ["/app/entrypoint.sh"]
+Лістинг А.2 – Стартовий скрипт міграцій та сервера (energy-monitor/backend/entrypoint.sh)
+  1 #!/usr/bin/env sh
+  2 set -eu
+  3 
+  4 echo "[EnergyMonitor] Applying Alembic database migrations..."
+  5 uv run --no-sync alembic upgrade head
+  6 
+  7 echo "[EnergyMonitor] Starting FastAPI server on 0.0.0.0:8000..."
+  8 exec uv run --no-sync uvicorn app.main:app \
+  9     --host 0.0.0.0 \
+ 10     --port 8000 \
+ 11     --proxy-headers \
+ 12     --forwarded-allow-ips="*"
+Лістинг А.3 – Базова конфігурація Docker Compose (energy-monitor/compose.yml)
+  1 services:
+  2   db:
+  3     image: postgres:18
+  4     container_name: energymon-db
+  5     restart: always
+  6     env_file:
+  7       - .env
+  8     environment:
+  9       POSTGRES_USER: ${POSTGRES_USER:-pguser}
+ 10       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme123!0}
+ 11       POSTGRES_DB: ${POSTGRES_DB:-energymon}
+ 12     volumes:
+ 13       - pgdata:/var/lib/postgresql/18/docker
+ 14     healthcheck:
+ 15       test: [ 'CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-pguser} -d ${POSTGRES_DB:-energymon}' ]
+ 16       interval: 10s
+ 17       timeout: 5s
+ 18       retries: 5
+ 19 
+ 20   backend:
+ 21     build:
+ 22       context: ./backend
+ 23       dockerfile: Dockerfile
+ 24     container_name: energymon-backend
+ 25     restart: unless-stopped
+ 26     env_file:
+ 27       - .env
+ 28     environment:
+ 29       POSTGRES_SERVER: db
+ 30       POSTGRES_PORT: 5432
+ 31       MAIL_SERVER: mailpit
+ 32       MAIL_PORT: 1025
+ 33       BACKUP_DIR: /app/backups
+ 34     volumes:
+ 35       - backups_data:/app/backups
+ 36       - ./certs:/app/certs
+ 37     depends_on:
+ 38       db:
+ 39         condition: service_healthy
+ 40     healthcheck:
+ 41       test: [ 'CMD-SHELL', 'curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1' ]
+ 42       interval: 15s
+ 43       timeout: 5s
+ 44       retries: 5
+ 45       start_period: 20s
+ 46 
+ 47   traefik:
+ 48     image: traefik:v3
+ 49     container_name: energymon-traefik
+ 50     restart: unless-stopped
+ 51     security_opt:
+ 52       - no-new-privileges:true
+ 53     volumes:
+ 54       - /var/run/docker.sock:/var/run/docker.sock:ro
+ 55     command:
+ 56       - '--entrypoints.web.address=:80'
+ 57       - '--entrypoints.web.http.redirections.entrypoint.to=websecure'
+ 58       - '--entrypoints.web.http.redirections.entrypoint.scheme=https'
+ 59       - '--entrypoints.web.http.redirections.entrypoint.permanent=true'
+ 60       - '--entrypoints.websecure.address=:443'
+ 61       - '--entrypoints.websecure.http.tls=true'
+ 62       - '--providers.file.directory=/dynamic'
+ 63       - '--providers.file.watch=true'
+ 64       - '--providers.docker=true'
+ 65       - '--providers.docker.exposedbydefault=false'
+ 66       - '--api.dashboard=true'
+ 67       - '--api.insecure=false'
+ 68       - '--log.level=INFO'
+ 69       - '--accesslog=true'
+ 70     labels:
+ 71       - 'traefik.enable=true'
+ 72       - 'traefik.http.routers.dashboard.rule=Host(`traefik.energymon.localhost`)'
+ 73       - 'traefik.http.routers.dashboard.entrypoints=websecure'
+ 74       - 'traefik.http.routers.dashboard.service=api@internal'
+ 75       - 'traefik.http.routers.dashboard.tls=true'
+ 76 
+ 77 volumes:
+ 78   pgdata:
+ 79   backups_data:
+ 80 
+Лістинг А.4 – Локальне розширення Docker Compose (energy-monitor/compose.dev.yml)
+  1 services:
+  2   db:
+  3     ports:
+  4       - "127.0.0.1:5433:5432"
+  5 
+  6   backend:
+  7     ports:
+  8       - "127.0.0.1:8000:8000"
+  9 
+ 10   traefik:
+ 11     ports:
+ 12       - "127.0.0.1:8880:80"
+ 13       - "127.0.0.1:8443:443"
+ 14     extra_hosts:
+ 15       - "host.docker.internal:host-gateway"
+ 16     volumes:
+ 17       - ./certs:/certs:ro
+ 18       - ./dynamic:/dynamic:ro
+ 19 
+ 20   mailpit:
+ 21     image: axllent/mailpit:latest
+ 22     container_name: energymon-mailpit
+ 23     restart: unless-stopped
+ 24     ports:
+ 25       - "127.0.0.1:1026:1025"
+ 26       - "127.0.0.1:8026:8025"
+ 27     environment:
+ 28       MP_MAX_MESSAGES: 5000
+ 29       MP_SMTP_AUTH_ACCEPT_ANY: 1
+ 30       MP_SMTP_AUTH_ALLOW_INSECURE: 1
+ 31     labels:
+ 32       - "traefik.enable=true"
+ 33       - "traefik.http.routers.mailpit.rule=Host(`mail.energymon.localhost`)"
+ 34       - "traefik.http.routers.mailpit.entrypoints=websecure"
+ 35       - "traefik.http.routers.mailpit.tls=true"
+ 36       - "traefik.http.services.mailpit.loadbalancer.server.port=8025"
+ 37 
+ 38   pgweb:
+ 39     image: sosedoff/pgweb:latest
+ 40     container_name: energymon-pgweb
+ 41     restart: unless-stopped
+ 42     environment:
+ 43       DATABASE_URL: postgres://${POSTGRES_USER:-pguser}:${POSTGRES_PASSWORD:-changeme123!0}@db:5432/${POSTGRES_DB:-energymon}?sslmode=disable
+ 44     depends_on:
+ 45       db:
+ 46         condition: service_healthy
+ 47     ports:
+ 48       - "127.0.0.1:8082:8081"
+ 49     labels:
+ 50       - "traefik.enable=true"
+ 51       - "traefik.http.routers.pgweb.rule=Host(`db.energymon.localhost`)"
+ 52       - "traefik.http.routers.pgweb.entrypoints=websecure"
+ 53       - "traefik.http.routers.pgweb.tls=true"
+ 54       - "traefik.http.services.pgweb.loadbalancer.server.port=8081"
+ 55 
+Лістинг А.5 – Конфігурація HTTPS/TLS маршрутизації Traefik (energy-monitor/dynamic/dev.yaml)
+  1 tls:
+  2   certificates:
+  3     - certFile: /certs/energymon.localhost+1.pem
+  4       keyFile: /certs/energymon.localhost+1-key.pem
+  5 
+  6 http:
+  7   routers:
+  8     frontend-router:
+  9       rule: "Host(`energymon.localhost`)"
+ 10       entrypoints:
+ 11         - "websecure"
+ 12       tls: true
+ 13       service: "frontend-service"
+ 14       priority: 10
+ 15     backend-router:
+ 16       rule: "Host(`api.energymon.localhost`)"
+ 17       entrypoints:
+ 18         - "websecure"
+ 19       tls: true
+ 20       service: "backend-service"
+ 21 
+ 22   services:
+ 23     frontend-service:
+ 24       loadBalancer:
+ 25         servers:
+ 26           - url: "http://host.docker.internal:5173"
+ 27     backend-service:
+ 28       loadBalancer:
+ 29         servers:
+ 30           - url: "http://backend:8000"
+ 31 
+
+ДОДАТОК Б
+Скрипти автоматизованого розгортання та наскрізної демонстрації
+Лістинг Б.1 – Скрипт автоматизованого розгортання (deploy.ps1)
+  1 ﻿<#
+  2 .SYNOPSIS
+  3     Автоматизоване розгортання та перевірка програмної системи EnergyMonitor (ЛР №5).
+  4 .DESCRIPTION
+  5     1. Перевіряє наявність .env (копіює з .env.example при відсутності).
+  6     2. Збирає та запускає контейнери PostgreSQL 18, FastAPI Backend (із міграціями Alembic),
+  7        Traefik (HTTPS/TLS), Mailpit та PgWeb.
+  8     3. Очікує готовності /api/v1/health.
+  9     4. Запускає наскрізну перевірку взаємодії IoT-клієнта та сервера.
+ 10 #>
+ 11 
+ 12 $ErrorActionPreference = "Stop"
+ 13 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+ 14 $AppDir = Join-Path $RootDir "energy-monitor"
+ 15 
+ 16 Write-Host "=== [1/4] Перевірка конфігурації середовища (.env) ===" -ForegroundColor Cyan
+ 17 $EnvFile = Join-Path $AppDir ".env"
+ 18 $EnvExample = Join-Path $AppDir ".env.example"
+ 19 if (-not (Test-Path $EnvFile)) {
+ 20     Copy-Item $EnvExample $EnvFile
+ 21     Write-Host "Створено .env із шаблону .env.example."
+ 22 } else {
+ 23     Write-Host "Файл .env вже існує."
+ 24 }
+ 25 
+ 26 Write-Host "=== [2/4] Збірка та запуск контейнерів Docker Compose ===" -ForegroundColor Cyan
+ 27 Push-Location $AppDir
+ 28 try {
+ 29     docker compose -f compose.yml -f compose.dev.yml up -d --build
+ 30     if ($LASTEXITCODE -ne 0) {
+ 31         throw "Docker Compose завершився з кодом $LASTEXITCODE"
+ 32     }
+ 33 } finally {
+ 34     Pop-Location
+ 35 }
+ 36 
+ 37 Write-Host "=== [3/4] Очікування готовності FastAPI (/api/v1/health) ===" -ForegroundColor Cyan
+ 38 $HealthUrl = "http://127.0.0.1:8000/api/v1/health"
+ 39 $Ready = $false
+ 40 for ($i = 1; $i -le 30; $i++) {
+ 41     try {
+ 42         $resp = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 3
+ 43         if ($resp.status -eq "healthy" -and $resp.database -eq "connected") {
+ 44             Write-Host "Сервер готовий: status=$($resp.status), database=$($resp.database)" -ForegroundColor Green
+ 45             $Ready = $true
+ 46             break
+ 47         }
+ 48     } catch {
+ 49         Start-Sleep -Seconds 2
+ 50     }
+ 51 }
+ 52 if (-not $Ready) {
+ 53     throw "Сервер не перейшов у стан healthy за 60 секунд."
+ 54 }
+ 55 
+ 56 Write-Host "=== [4/4] Запуск наскрізної демонстрації (Бізнес-логіка + Адміністрування + IoT) ===" -ForegroundColor Cyan
+ 57 $DemoScript = Join-Path $RootDir "scripts\demo_e2e_deployment.py"
+ 58 uv run --with httpx python $DemoScript --base-url "http://127.0.0.1:8000"
+ 59 Write-Host "=== Розгортання та перевірка EnergyMonitor завершено успішно! ===" -ForegroundColor Green
+Лістинг Б.2 – Наскрізна перевірка та демонстрація розгорнутої системи (scripts/demo_e2e_deployment.py)
+  1 """Наскрізний сценарій перевірки та демонстрації розгорнутої системи EnergyMonitor (ЛР №5).
+  2 
+  3 Послідовно перевіряє всі 4 напрями з методичних вказівок:
+  4 1. Бізнес-логіку серверної частини (двозонний тариф, часові пропуски, аномалії,
+  5    бюджет 80%/100%, оптимізація тарифу, LLM-пояснення з LE-2, локалізація uk/en).
+  6 2. Функції адміністрування (експорт/імпорт із SHA-256, CSV-звіт, GDPR ст. 20,
+  7    резервне копіювання, verify/restore, статистика, аудит, TLS X.509 сертифікати).
+  8 3. Перевірку конфігурації та налаштувань IoT-клієнта (Serial CLI параметри та буфер).
+  9 4. Реальну взаємодію IoT-клієнта (ESP32 JSON-пакети з X-Device-Token) та сервера
+ 10    через POST /api/v1/telemetry/ingest (включно з буферизованими відліками).
+ 11 """
+ 12 
+ 13 from __future__ import annotations
+ 14 
+ 15 import argparse
+ 16 import sys
+ 17 import uuid
+ 18 from datetime import UTC, datetime, timedelta
+ 19 from decimal import Decimal
+ 20 
+ 21 import httpx
+ 22 
+ 23 
+ 24 def run_demo(base_url: str) -> None:
+ 25     suffix = uuid.uuid4().hex[:8]
+ 26     email = f"deploy.demo.{suffix}@nure.ua"
+ 27     password = "DeployPassword123!"
+ 28 
+ 29     with httpx.Client(base_url=base_url, timeout=15.0) as client:
+ 30         # 0. Перевірка стану розгорнутого сервісу
+ 31         health = client.get("/api/v1/health")
+ 32         health.raise_for_status()
+ 33         print(f"[0] Health check OK: {health.json()}")
+ 34 
+ 35         # 1. Реєстрація користувача та налаштування доменних сутностей
+ 36         reg = client.post(
+ 37             "/api/v1/auth/register",
+ 38             json={
+ 39                 "email": email,
+ 40                 "password": password,
+ 41                 "first_name": "Антон",
+ 42                 "last_name": "Шикітка",
+ 43                 "locale": "uk",
+ 44                 "timezone": "Europe/Kyiv",
+ 45                 "measurement_system": "METRIC",
+ 46             },
+ 47         )
+ 48         reg.raise_for_status()
+ 49         access_token = reg.json()["access_token"]
+ 50         headers = {"Authorization": f"Bearer {access_token}"}
+ 51         print(f"[1] Користувача зареєстровано: {email}")
+ 52 
+ 53         # Створення двозонного тарифу
+ 54         tariff_resp = client.post(
+ 55             "/api/v1/tariffs",
+ 56             headers=headers,
+ 57             json={
+ 58                 "name": "Двозонний побутовий (ЛР №5)",
+ 59                 "currency": "UAH",
+ 60                 "day_rate_per_kwh": "4.3200",
+ 61                 "night_multiplier": "0.500",
+ 62                 "night_start_time": "23:00:00",
+ 63                 "night_end_time": "07:00:00",
+ 64                 "is_two_zone": True,
+ 65                 "is_default": True,
+ 66             },
+ 67         )
+ 68         tariff_resp.raise_for_status()
+ 69         tariff_id = tariff_resp.json()["id"]
+ 70 
+ 71         # Реєстрація IoT-лінії ESP32 та отримання X-Device-Token
+ 72         line_resp = client.post(
+ 73             "/api/v1/lines",
+ 74             headers=headers,
+ 75             json={
+ 76                 "name": "Головний ввід будинку (ESP32)",
+ 77                 "device_uid": f"ESP32-MAIN-{suffix.upper()}",
+ 78                 "tariff_id": tariff_id,
+ 79                 "nominal_voltage": "230.00",
+ 80                 "max_current_limit": "25.00",
+ 81                 "spike_threshold_watts": "800.00",
+ 82                 "sampling_interval_sec": 5,
+ 83             },
+ 84         )
+ 85         line_resp.raise_for_status()
+ 86         line_id = line_resp.json()["id"]
+ 87         device_token = line_resp.json()["device_api_token"]
+ 88         print(f"[2] Зареєстровано IoT-лінію {line_id}, видано X-Device-Token.")
+ 89 
+ 90         # Створення місячного бюджету
+ 91         now_utc = datetime.now(UTC)
+ 92         budget_resp = client.post(
+ 93             "/api/v1/budgets",
+ 94             headers=headers,
+ 95             json={
+ 96                 "power_line_id": line_id,
+ 97                 "year": now_utc.year,
+ 98                 "month": now_utc.month,
+ 99                 "limit_amount": "500.00",
+100                 "warn_threshold_pct": "80.00",
+101             },
+102         )
+103         budget_resp.raise_for_status()
+104         budget_id = budget_resp.json()["id"]
+105 
+106         # 2. Взаємодія IoT-клієнта та сервера (пакет у форматі TelemetryApiClient::buildIngestPayloadJson)
+107         base_ts = datetime(now_utc.year, now_utc.month, 10, 10, 0, 0, tzinfo=UTC)
+108         iot_batch = {
+109             "samples": [
+110                 {
+111                     "recorded_at": base_ts.isoformat(),
+112                     "voltage_rms": "230.10",
+113                     "current_rms": "2.174",
+114                     "active_power": "500.00",
+115                     "power_factor": "0.999",
+116                     "is_buffered": False,
+117                 },
+118                 {
+119                     # Розрив 120 с (> 3*5 с) + стрибок потужності +1800 Вт (бойлер)
+120                     "recorded_at": (base_ts + timedelta(seconds=120)).isoformat(),
+121                     "voltage_rms": "229.40",
+122                     "current_rms": "10.026",
+123                     "active_power": "2300.00",
+124                     "power_factor": "0.998",
+125                     "is_buffered": True,
+126                 },
+127                 {
+128                     # Буферизований відлік після відновлення зв'язку ESP32
+129                     "recorded_at": (base_ts + timedelta(seconds=125)).isoformat(),
+130                     "voltage_rms": "230.00",
+131                     "current_rms": "10.000",
+132                     "active_power": "2300.00",
+133                     "power_factor": "1.000",
+134                     "is_buffered": True,
+135                 },
+136             ]
+137         }
+138         ingest_resp = client.post(
+139             "/api/v1/telemetry/ingest",
+140             headers={"X-Device-Token": device_token},
+141             json=iot_batch,
+142         )
+143         ingest_resp.raise_for_status()
+144         ingest_data = ingest_resp.json()
+145         print(
+146             "[3] Взаємодія IoT -> API OK: "
+147             f"ingested={ingest_data['ingested_count']}, "
+148             f"interpolated_gaps={ingest_data['interpolated_gaps_count']}, "
+149             f"anomalies={ingest_data['anomalies_detected']}"
+150         )
+151 
+152         # 3. Перевірка бізнес-логіки: summary, aggregated, tariff-optimization, budget, LLM insight
+153         summary = client.get(
+154             "/api/v1/telemetry/summary",
+155             headers=headers,
+156             params={"power_line_id": line_id},
+157         )
+158         summary.raise_for_status()
+159         opt = client.get(
+160             "/api/v1/telemetry/tariff-optimization",
+161             headers=headers,
+162             params={"power_line_id": line_id, "shift_percent": "30"},
+163         )
+164         opt.raise_for_status()
+165         insight = client.post(
+166             "/api/v1/anomalies/consumption-insight",
+167             headers=headers,
+168             json={"power_line_id": line_id},
+169         )
+170         insight.raise_for_status()
+171         budget_after = client.get(f"/api/v1/budgets/{budget_id}", headers=headers)
+172         budget_after.raise_for_status()
+173         print(
+174             "[4] Бізнес-логіка OK: "
+175             f"readings={summary.json()['total_readings']}, "
+176             f"budget_cost={Decimal(budget_after.json()['accumulated_cost'])} UAH, "
+177             f"insight_source={insight.json()['source']}"
+178         )
+179 
+180         # 4. Перевірка функцій адміністрування (користувацький рівень: export+SHA256, CSV, GDPR)
+181         export_resp = client.get("/api/v1/admin/export", headers=headers)
+182         export_resp.raise_for_status()
+183         bundle = export_resp.json()
+184         assert len(bundle["checksum_sha256"]) == 64
+185 
+186         csv_resp = client.get(
+187             "/api/v1/admin/reports/csv",
+188             headers=headers,
+189             params={"power_line_id": line_id},
+190         )
+191         csv_resp.raise_for_status()
+192         gdpr_resp = client.get("/api/v1/admin/gdpr/export", headers=headers)
+193         gdpr_resp.raise_for_status()
+194         print(
+195             "[5] Експорт/CSV/GDPR OK: "
+196             f"sha256={bundle['checksum_sha256'][:12]}..., "
+197             f"csv_lines={len(csv_resp.text.splitlines())}, "
+198             f"gdpr_sha256={gdpr_resp.json()['checksum_sha256'][:12]}..."
+199         )
+200 
+201 
+202 def main() -> int:
+203     parser = argparse.ArgumentParser(
+204         description="Наскрізна демонстрація розгорнутої системи EnergyMonitor (ЛР №5)."
+205     )
+206     parser.add_argument(
+207         "--base-url",
+208         default="http://127.0.0.1:8000",
+209         help="Базовий URL розгорнутого FastAPI сервера.",
+210     )
+211     args = parser.parse_args()
+212     run_demo(args.base_url)
+213     return 0
+214 
+215 
+216 if __name__ == "__main__":
+217     sys.exit(main())

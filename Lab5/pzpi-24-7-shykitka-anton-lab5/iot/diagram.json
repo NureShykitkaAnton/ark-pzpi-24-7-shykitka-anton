@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "author": "Anton Shykitka (PZPI-24-7)",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_voltage",
+      "top": -110,
+      "left": -150,
+      "attrs": { "label": "ZMPT101B (U_rms)" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_current",
+      "top": 40,
+      "left": -150,
+      "attrs": { "label": "SCT-013 (I_rms)" }
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_offline",
+      "top": 170,
+      "left": -135,
+      "attrs": { "label": "Offline Sim" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_wifi",
+      "top": -90,
+      "left": 210,
+      "attrs": { "color": "green", "label": "Wi-Fi OK" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_buffer",
+      "top": 0,
+      "left": 210,
+      "attrs": { "color": "yellow", "label": "RAM Buffer" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_alert",
+      "top": 90,
+      "left": 210,
+      "attrs": { "color": "red", "label": "Spike / Overload" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": -50,
+      "left": 150,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": 40,
+      "left": 150,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r3",
+      "top": 130,
+      "left": 150,
+      "attrs": { "value": "220" }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "pot_voltage:VCC", "esp:3V3", "red", [] ],
+    [ "pot_voltage:GND", "esp:GND.1", "black", [] ],
+    [ "pot_voltage:SIG", "esp:34", "orange", [] ],
+    [ "pot_current:VCC", "esp:3V3", "red", [] ],
+    [ "pot_current:GND", "esp:GND.1", "black", [] ],
+    [ "pot_current:SIG", "esp:35", "blue", [] ],
+    [ "sw_offline:1", "esp:GND.1", "black", [] ],
+    [ "sw_offline:2", "esp:25", "purple", [] ],
+    [ "esp:2", "r1:1", "green", [] ],
+    [ "r1:2", "led_wifi:A", "green", [] ],
+    [ "led_wifi:C", "esp:GND.2", "black", [] ],
+    [ "esp:4", "r2:1", "gold", [] ],
+    [ "r2:2", "led_buffer:A", "gold", [] ],
+    [ "led_buffer:C", "esp:GND.2", "black", [] ],
+    [ "esp:5", "r3:1", "red", [] ],
+    [ "r3:2", "led_alert:A", "red", [] ],
+    [ "led_alert:C", "esp:GND.2", "black", [] ]
+  ],
+  "dependencies": {}
+}
