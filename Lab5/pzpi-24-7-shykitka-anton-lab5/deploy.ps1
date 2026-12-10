@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated deployment and HTTPS verification for EnergyMonitor (Lab 5).
 .DESCRIPTION
@@ -108,7 +108,7 @@ $Ready = $false
 for ($i = 1; $i -le 30; $i++) {
     $Out = curl.exe -sk --max-time 3 `
         --resolve "api.energymon.localhost:8443:127.0.0.1" `
-        -w "`nHTTP_CODE:%{http_code} TLS_VERSION:%{ssl_verify_result}" `
+        -w "`nHTTP_CODE:%{http_code} TLS_VERSION:%{ssl_version}" `
         "https://api.energymon.localhost:8443/api/v1/health" 2>$null
     if ($LASTEXITCODE -eq 0 -and $Out -match "HTTP_CODE:200" -and $Out -match '"status":"healthy"' -and $Out -match '"database":"connected"') {
         Write-Host "Traefik HTTPS healthcheck OK: $Out" -ForegroundColor Green

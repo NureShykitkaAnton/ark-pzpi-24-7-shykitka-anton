@@ -4,7 +4,7 @@
 .DESCRIPTION
     1. Start Docker Compose infrastructure (PostgreSQL 18, Traefik, Mailpit, PgWeb).
     2. Apply Alembic database migrations.
-    3. Run 12 backend unit and integration tests (pytest).
+    3. Run 13 backend unit and integration tests (pytest).
     4. Start live FastAPI server and run IoT -> API E2E demo (demo_e2e_deployment.py).
     5. Compile and run 6 C++17 IoT unit test suites (MSVC /W4).
 #>
@@ -41,7 +41,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Alembic migration failed." }
     }
 
-    Write-Host "`n=== [3/5] Running 12 backend tests (pytest) ===" -ForegroundColor Cyan
+    Write-Host "`n=== [3/5] Running 13 backend tests (pytest) ===" -ForegroundColor Cyan
     uv run --offline pytest
     if ($LASTEXITCODE -ne 0) { throw "Backend pytest suite failed." }
 

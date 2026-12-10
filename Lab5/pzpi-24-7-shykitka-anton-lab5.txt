@@ -313,7 +313,7 @@ IoT-клієнт (ESP32 / Wokwi) | firmware.bin (esp32dev / wokwi) | Wi-Fi HTTPS
 ДОДАТОК Б
 Скрипти автоматизованого розгортання та наскрізної демонстрації
 Лістинг Б.1 – Скрипт автоматизованого розгортання (deploy.ps1)
-  1 ﻿<#
+  1 <#
   2 .SYNOPSIS
   3     Automated deployment and HTTPS verification for EnergyMonitor (Lab 5).
   4 .DESCRIPTION
@@ -423,7 +423,7 @@ IoT-клієнт (ESP32 / Wokwi) | firmware.bin (esp32dev / wokwi) | Wi-Fi HTTPS
 108 for ($i = 1; $i -le 30; $i++) {
 109     $Out = curl.exe -sk --max-time 3 `
 110         --resolve "api.energymon.localhost:8443:127.0.0.1" `
-111         -w "`nHTTP_CODE:%{http_code} TLS_VERSION:%{ssl_verify_result}" `
+111         -w "`nHTTP_CODE:%{http_code} TLS_VERSION:%{ssl_version}" `
 112         "https://api.energymon.localhost:8443/api/v1/health" 2>$null
 113     if ($LASTEXITCODE -eq 0 -and $Out -match "HTTP_CODE:200" -and $Out -match '"status":"healthy"' -and $Out -match '"database":"connected"') {
 114         Write-Host "Traefik HTTPS healthcheck OK: $Out" -ForegroundColor Green
