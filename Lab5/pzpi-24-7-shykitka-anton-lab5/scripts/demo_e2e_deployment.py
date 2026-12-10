@@ -26,7 +26,7 @@ def run_demo(base_url: str) -> None:
     email = f"deploy.demo.{suffix}@nure.ua"
     password = "DeployPassword123!"
 
-    with httpx.Client(base_url=base_url, timeout=15.0) as client:
+    with httpx.Client(base_url=base_url, timeout=15.0, trust_env=False) as client:
         # 0. Перевірка стану розгорнутого сервісу
         health = client.get("/api/v1/health")
         health.raise_for_status()
@@ -146,7 +146,7 @@ def run_demo(base_url: str) -> None:
             "[3] Взаємодія IoT -> API OK: "
             f"ingested={ingest_data['ingested_count']}, "
             f"interpolated_gaps={ingest_data['interpolated_gaps_count']}, "
-            f"anomalies={ingest_data['anomalies_detected']}"
+            f"anomalies={ingest_data['anomalies_detected_count']}"
         )
 
         # 3. Перевірка бізнес-логіки: summary, aggregated, tariff-optimization, budget, LLM insight

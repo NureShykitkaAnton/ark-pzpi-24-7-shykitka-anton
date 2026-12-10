@@ -398,7 +398,7 @@ IoT-клієнт ESP32 | C++17 / PlatformIO / Wokwi | Wi-Fi HTTPS -> :8443 / USB
  26     email = f"deploy.demo.{suffix}@nure.ua"
  27     password = "DeployPassword123!"
  28 
- 29     with httpx.Client(base_url=base_url, timeout=15.0) as client:
+ 29     with httpx.Client(base_url=base_url, timeout=15.0, trust_env=False) as client:
  30         # 0. Перевірка стану розгорнутого сервісу
  31         health = client.get("/api/v1/health")
  32         health.raise_for_status()
@@ -518,7 +518,7 @@ IoT-клієнт ESP32 | C++17 / PlatformIO / Wokwi | Wi-Fi HTTPS -> :8443 / USB
 146             "[3] Взаємодія IoT -> API OK: "
 147             f"ingested={ingest_data['ingested_count']}, "
 148             f"interpolated_gaps={ingest_data['interpolated_gaps_count']}, "
-149             f"anomalies={ingest_data['anomalies_detected']}"
+149             f"anomalies={ingest_data['anomalies_detected_count']}"
 150         )
 151 
 152         # 3. Перевірка бізнес-логіки: summary, aggregated, tariff-optimization, budget, LLM insight
